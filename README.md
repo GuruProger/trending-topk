@@ -1,6 +1,16 @@
 # Trending TopK
 
-![CI](https://github.com/GuruProger/trending-topk/actions/workflows/ci.yml/badge.svg)
+[![CI](https://github.com/GuruProger/trending-topk/actions/workflows/ci.yml/badge.svg)](https://github.com/GuruProger/trending-topk/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
+
+**In-memory сервис топ-N поисковых запросов за последние 5 минут.** Читает поток из Kafka, агрегирует его в 300
+односекундных бакетах, отдаёт топ из кэша за ~100 нс и защищается от накруток. Go 1.26, Kafka, Prometheus, Grafana —
+весь стек поднимается одной командой `docker compose up -d --build`.
+
+[![Grafana dashboard](docs/screenshots/grafana-dashboard.png)](docs/screenshots/grafana-dashboard.png)
+
+<sub>Grafana после демо-прогона: rate событий по статусам, p95/p99 API, storage, anti-bot, Kafka lag и cache rebuild.</sub>
 
 ## 📋 Содержание
 
@@ -15,6 +25,7 @@
 - [⚡ Производительность](#-производительность)
 - [📊 Мониторинг](#-мониторинг)
 - [🧪 Тестирование](#-тестирование)
+- [🧭 Ограничения и развитие](#-ограничения-и-развитие)
 
 ---
 
@@ -38,7 +49,7 @@
 
 ### Требования
 
-- **Docker & Docker Compose** — для запуска всего стека в Docker (рекомендуемый путь)
+- **Docker Engine 24+ и Docker Compose v2** — для запуска всего стека (рекомендуемый путь)
 - **Go 1.26** — только для локальной разработки без контейнеров
 
 ### Запуск в Docker
@@ -52,6 +63,17 @@ docker compose --profile demo run --rm producer
 
 # 3. Проверяем результат
 curl "http://localhost:8080/api/v1/trending?limit=10"
+```
+
+> `kafka-init` — одноразовый контейнер: создаёт топик `search_events` до старта consumer'а и завершается с кодом `0`.
+> Это исключает ситуацию, когда consumer вступает в группу раньше, чем появился топик, и навсегда остаётся с нулём
+> партиций.
+
+### Остановка
+
+```bash
+docker compose down       # остановить стек, данные Prometheus/Grafana сохранить
+docker compose down -v    # остановить и удалить volume'ы
 ```
 
 ### Доступные сервисы
@@ -82,6 +104,18 @@ go run ./cmd/producer
 
 > ⚠️ При запуске сервиса на хосте Prometheus (scrape target `app:8080`) его не видит —
 > для сбора метрик используйте полный Docker-стек.
+
+<details>
+<summary>Если что-то не поднялось</summary>
+
+```bash
+docker compose ps                  # статусы и healthcheck всех сервисов
+docker compose logs -f app         # логи приложения
+docker compose logs kafka-init     # создался ли топик search_events
+docker compose down -v && docker compose up -d --build   # чистый перезапуск
+```
+
+</details>
 
 ---
 
@@ -115,6 +149,7 @@ trending-topk/
 ├── monitoring/
 │   ├── prometheus.yml              # Конфиг Prometheus
 │   └── grafana/provisioning/       # Auto-provisioned datasources & dashboards
+├── docs/screenshots/               # Скриншоты для README
 ├── Dockerfile                      # Multi-stage сборка server + producer
 ├── .dockerignore                   # Исключения для docker build context
 ├── docker-compose.yml              # Kafka KRaft + app + Prometheus + Grafana
@@ -208,7 +243,15 @@ flowchart LR
 
 **Параметры:**
 
-- `limit` (query, optional) — количество результатов. По умолчанию `10`, максимум `100`.
+- `limit` (query, optional) — количество результатов. По умолчанию `10`; значения больше `100` обрезаются до `100`;
+  нечисловые значения и `< 1` возвращают `400`.
+
+**Коды ответа:**
+
+| Код | Тело | Когда |
+|-----|------|-------|
+| `200` | JSON | успех |
+| `400` | `Invalid limit parameter` | `limit` не число или `< 1` |
 
 **Пример запроса:**
 
@@ -229,6 +272,14 @@ curl "http://localhost:8080/api/v1/trending?limit=5"
   ],
   "count": 5
 }
+```
+
+**Пример ошибки:**
+
+```bash
+curl -i "http://localhost:8080/api/v1/trending?limit=abc"
+# HTTP/1.1 400 Bad Request
+# Invalid limit parameter
 ```
 
 ### `GET /api/v1/stoplist/`
@@ -294,6 +345,17 @@ curl -X DELETE http://localhost:8080/api/v1/stoplist/ \
   "word": "нежелательное_слово"
 }
 ```
+
+**Коды ответа (stoplist):**
+
+| Метод | Код | Когда |
+|-------|-----|-------|
+| `GET` | `200` | всегда |
+| `POST` | `201` | слово добавлено |
+| `DELETE` | `200` | слово удалено (идемпотентно) |
+| `POST` / `DELETE` | `400` | пустое слово или невалидный JSON |
+
+Слова тримятся по краям; повторные `POST`/`DELETE` не возвращают ошибку.
 
 ### `GET /health`
 
@@ -398,6 +460,9 @@ SearchEvent → IsBlocked(query)?
 
 Измерения проводились на **Intel Core i5-9300HF @ 2.40GHz** через `go test -bench`.
 
+> Это микробенчмарки ядра, а не нагрузочный тест end-to-end. Целевой **p99 < 5 ms** — требование ТЗ;
+> под конкурентной нагрузкой он не измерялся (для этого нужны k6/vegeta + pprof).
+
 ### Unit Benchmarks
 
 #### Ring Buffer (ядро системы)
@@ -466,6 +531,19 @@ SearchEvent → IsBlocked(query)?
 
 **Плюс автоматически:** Go runtime метрики (goroutines, memory, GC) через `promhttp`.
 
+### Полезные PromQL-запросы
+
+```promql
+# RPS обработки по статусам
+sum by (status) (rate(trending_events_processed_total[1m]))
+
+# p99 латентности API за 5 минут
+histogram_quantile(0.99, sum by (le) (rate(trending_api_request_duration_seconds_bucket[5m])))
+
+# Сколько событий сейчас в окне
+trending_storage_total_events
+```
+
 ### Готовый Grafana-дашборд
 
 Docker-compose автоматически поднимает Grafana с provisioned дашбордом **«Trending TopK Service»**, содержащим 7 ключевых
@@ -477,6 +555,8 @@ Docker-compose автоматически поднимает Grafana с provisio
 - Cache Rebuild Duration (p99)
 - Kafka Message Lag (p95)
 - Anti-Bot Cache Size & Stop List Size
+
+Скриншот дашборда — в [начале README](#trending-topk).
 
 ---
 
@@ -496,13 +576,47 @@ go test -bench=. -benchmem ./internal/storage/... -v
 go test -bench=Parallel -benchmem -cpu=1,2,4,8 ./internal/storage/... -v
 ```
 
-**Покрытие:**
+**46 тестов + 13 бенчмарков. Покрытие:**
 
-- ✅ 8 тестов StopList (CRUD, concurrency, edge cases)
-- ✅ 12 тестов AntiBot (Token Bucket logic, LRU eviction, stats)
-- ✅ 13 тестов RingBuffer (sliding window, caching, integration)
-- ✅ HTTP-тесты API: trending (валидация limit, cap 100, сортировка), health, stoplist CRUD
-- ✅ Тесты consumer: валидация и нормализация событий (пустой query, timestamp, user_id)
-- ✅ Все тесты storage включают сценарии concurrent access
-- ✅ CI (GitHub Actions): build + vet + test -race на каждый push и pull request
+| Пакет | Тесты | Покрытие |
+|-------|------:|---------:|
+| `internal/storage` | 33 | 94.2% |
+| `internal/api` | 8 | 65.9% |
+| `internal/consumer` | 5 | 30.3% |
+
+- `storage`: 8 StopList + 12 AntiBot + 13 RingBuffer, включая сценарии concurrent access
+- `api`: trending (валидация `limit`, cap 100, сортировка), `/health`, stoplist CRUD
+- `consumer`: валидация и нормализация событий (пустой `query`, `timestamp ≤ 0`, пустой `user_id`)
+- CI (GitHub Actions): build + vet + test -race на каждый push и pull request
+
+### E2E-проверка
+
+```bash
+docker compose up -d --build
+docker compose --profile demo run --rm producer
+curl -s "http://localhost:8080/api/v1/trending?limit=5"
+curl -s http://localhost:8080/metrics | grep trending_
+```
+
+Ожидаемо: непустой топ, `accepted + blocked_antibot` равно числу отправленных событий, Prometheus target
+`app:8080` — `up`, дашборд Grafana заполнен.
+
+---
+
+## 🧭 Ограничения и развитие
+
+Сервис сознательно сделан как MVP. Что важно знать:
+
+| Ограничение | Следствие | Что делать в production |
+|-------------|-----------|--------------------------|
+| Состояние только в памяти | инстанс нельзя масштабировать горизонтально без партиционирования | шардирование по `query` или внешнее хранилище (Redis, ClickHouse) |
+| Стоп-лист не персистится | после рестарта пуст | хранить в БД/конфиге + audit log |
+| Нет авторизации на stoplist API | любой может менять стоп-лист | mTLS/OAuth2, RBAC |
+| At-least-once Kafka | возможен двойной учёт при rebalance | дедупликация по `event_id` |
+| `cacheTTL` 500 ms захардкожен | до 0.5 с устаревания топа | вынести в конфиг |
+| Нет нагрузочного теста | p99 < 5 ms не подтверждён под нагрузкой | k6/vegeta + pprof, SLO-алерты |
+| Один инстанс | нет HA | несколько реплик + leader election/шардирование |
+
+**Куда развивать:** persistence истории, query velocity limit, Helm-чарт, OpenTelemetry-трейсинг, алерты на
+`trending_kafka_message_lag_seconds` и `trending_cache_rebuild_duration_seconds`.
 

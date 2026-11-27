@@ -24,3 +24,5 @@ go.work
 
 # Docker volumes
 /tmp/
+# Playwright MCP artifacts
+.playwright-mcp/
