@@ -34,10 +34,12 @@ func Load() *Config {
 			Port: getEnv("SERVER_PORT", "8080"),
 		},
 		Kafka: KafkaConfig{
-			Brokers:     []string{getEnv("KAFKA_BROKERS", "localhost:9092")},
-			Topic:       getEnv("KAFKA_TOPIC", "search_events"),
-			GroupID:     getEnv("KAFKA_GROUP_ID", "trending_service"),
-			StartOffset: -1, // Эквивалент kafka.FirstOffset (читать с самого начала при старте)
+			Brokers: []string{getEnv("KAFKA_BROKERS", "localhost:9092")},
+			Topic:   getEnv("KAFKA_TOPIC", "search_events"),
+			GroupID: getEnv("KAFKA_GROUP_ID", "trending_service"),
+			// kafka.FirstOffset == -2: читать с начала топика, если у группы нет сохраненного offset.
+			// В kafka-go -1 — это LastOffset (только новые сообщения).
+			StartOffset: -2,
 		},
 		Storage: StorageConfig{
 			WindowSize: 5 * time.Minute,

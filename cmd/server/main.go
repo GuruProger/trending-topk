@@ -32,6 +32,7 @@ func main() {
 		cfg.Kafka.Brokers,
 		cfg.Kafka.Topic,
 		cfg.Kafka.GroupID,
+		cfg.Kafka.StartOffset,
 		store,
 	)
 

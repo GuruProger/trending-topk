@@ -18,14 +18,18 @@ type KafkaConsumer struct {
 	storage storage.TrendingStorage
 }
 
-func NewKafkaConsumer(brokers []string, topic, groupID string, store storage.TrendingStorage) *KafkaConsumer {
+// NewKafkaConsumer создает consumer.
+// startOffset задает, откуда читать при отсутствии сохраненного offset у группы:
+// kafka.FirstOffset (-2) — с начала топика, kafka.LastOffset (-1) — только новые сообщения.
+func NewKafkaConsumer(brokers []string, topic, groupID string, startOffset int64, store storage.TrendingStorage) *KafkaConsumer {
 	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers:  brokers,
-		GroupID:  groupID,
-		Topic:    topic,
-		MinBytes: 1e3,             // Минимальный размер батча (1KB)
-		MaxBytes: 10e6,            // Максимальный размер батча (10MB)
-		MaxWait:  1 * time.Second, // Максимальное время ожидания батча
+		Brokers:     brokers,
+		GroupID:     groupID,
+		Topic:       topic,
+		StartOffset: startOffset,
+		MinBytes:    1e3,             // Минимальный размер батча (1KB)
+		MaxBytes:    10e6,            // Максимальный размер батча (10MB)
+		MaxWait:     1 * time.Second, // Максимальное время ожидания батча
 	})
 	return &KafkaConsumer{
 		reader:  reader,

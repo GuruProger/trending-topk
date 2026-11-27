@@ -215,12 +215,19 @@ func (s *RingBufferStorage) rebuildCache(limit int) []string {
 	currentTime := time.Now().Unix()
 	cutoffTime := currentTime - int64(s.bucketCount)
 
-	// Продвигаем currentSecond вперед, если прошло много времени без событий
+	// Продвигаем currentSecond вперед, если прошло много времени без событий.
+	// Начинаем с cutoffTime+1, а не с currentSecond+1: все бакеты старше окна
+	// будут очищены при переиспользовании индексов (за cutoffTime..currentTime
+	// проходит ровно bucketCount итераций, по одной на каждый индекс).
+	// Иначе холодный старт (currentSecond == 0) сканировал бы ~1.7 млрд секунд
+	// с эпохи Unix, удерживая write-lock около секунды.
 	if currentTime > s.currentSecond {
-		for sec := s.currentSecond + 1; sec <= currentTime; sec++ {
-			if sec > cutoffTime {
-				s.moveToNewBucket(sec)
-			}
+		firstSecond := s.currentSecond + 1
+		if firstSecond <= cutoffTime {
+			firstSecond = cutoffTime + 1
+		}
+		for sec := firstSecond; sec <= currentTime; sec++ {
+			s.moveToNewBucket(sec)
 		}
 		s.currentSecond = currentTime
 	}
