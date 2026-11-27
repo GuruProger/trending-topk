@@ -1,3 +1,7 @@
+# Trending TopK
+
+![CI](https://github.com/GuruProger/trending-topk/actions/workflows/ci.yml/badge.svg)
+
 ## 📋 Содержание
 
 - [🎯 Задача](#-задача)
@@ -75,9 +79,12 @@ trending-topk/
 │   │   ├── handler.go              # Общая структура и регистрация роутов
 │   │   ├── trending.go             # GET /api/v1/trending
 │   │   ├── stoplist.go             # CRUD /api/v1/stoplist/
-│   │   └── metrics_middleware.go   # Prometheus middleware для HTTP
+│   │   ├── metrics_middleware.go   # Prometheus middleware для HTTP
+│   │   └── *_test.go               # HTTP-тесты хендлеров
 │   ├── config/config.go            # Конфигурация
-│   ├── consumer/kafka.go           # Kafka consumer с метриками
+│   ├── consumer/
+│   │   ├── kafka.go                # Kafka consumer с метриками
+│   │   └── kafka_test.go           # Тесты валидации и нормализации событий
 │   ├── metrics/metrics.go          # Определения всех Prometheus-метрик
 │   ├── models/event.go             # Контракт SearchEvent
 │   └── storage/
@@ -91,6 +98,7 @@ trending-topk/
 │   ├── prometheus.yml              # Конфиг Prometheus
 │   └── grafana/provisioning/       # Auto-provisioned datasources & dashboards
 ├── docker-compose.yml              # Kafka KRaft + Prometheus + Grafana
+├── .github/workflows/ci.yml        # CI: build + vet + test -race
 ├── go.mod
 └── README.md
 ```
@@ -455,13 +463,13 @@ Docker-compose автоматически поднимает Grafana с provisio
 ## 🧪 Тестирование
 
 ```bash
-# Unit-тесты
-go test ./internal/storage/... -v
+# Все unit-тесты (storage, api, consumer)
+go test ./... -race -cover
 
-# С покрытием
-go test ./internal/storage/... -cover
+# Подробный вывод
+go test ./... -v
 
-# Бенчмарки
+# Бенчмарки ядра (storage)
 go test -bench=. -benchmem ./internal/storage/... -v
 
 # Параллельные бенчмарки на разных CPU
@@ -472,6 +480,9 @@ go test -bench=Parallel -benchmem -cpu=1,2,4,8 ./internal/storage/... -v
 
 - ✅ 8 тестов StopList (CRUD, concurrency, edge cases)
 - ✅ 12 тестов AntiBot (Token Bucket logic, LRU eviction, stats)
-- ✅ 12 тестов RingBuffer (sliding window, caching, integration)
-- ✅ Все тесты включают сценарии concurrent access
+- ✅ 13 тестов RingBuffer (sliding window, caching, integration)
+- ✅ HTTP-тесты API: trending (валидация limit, cap 100, сортировка), health, stoplist CRUD
+- ✅ Тесты consumer: валидация и нормализация событий (пустой query, timestamp, user_id)
+- ✅ Все тесты storage включают сценарии concurrent access
+- ✅ CI (GitHub Actions): build + vet + test -race на каждый push и pull request
 
