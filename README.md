@@ -38,32 +38,50 @@
 
 ### Требования
 
-- Go 1.26
-- Docker & Docker Compose
+- **Docker & Docker Compose** — для запуска всего стека в Docker (рекомендуемый путь)
+- **Go 1.26** — только для локальной разработки без контейнеров
 
-### Запуск одной командой
+### Запуск в Docker
 
 ```bash
-# 1. Поднимаем инфраструктуру (Kafka, Prometheus, Grafana)
-docker compose up -d
+# 1. Собираем образ и поднимаем весь стек (Kafka, сервис, Prometheus, Grafana)
+docker compose up -d --build
 
-# 2. Запускаем сервис
-go run cmd/server/main.go
+# 2. Отправляем демо-события (одноразовый producer)
+docker compose --profile demo run --rm producer
 
-# 3. В отдельном терминале — отправляем тестовые события
-go run cmd/producer/main.go
-
-# 4. Проверяем результат
+# 3. Проверяем результат
 curl "http://localhost:8080/api/v1/trending?limit=10"
 ```
 
 ### Доступные сервисы
 
-| Сервис     | URL                   | Логин/Пароль      |
-|------------|-----------------------|-------------------|
-| API        | http://localhost:8080 | —                 |
-| Prometheus | http://localhost:9090 | —                 |
-| Grafana    | http://localhost:3000 | `admin` / `admin` |
+| Сервис     | URL                          | Логин/Пароль      |
+|------------|------------------------------|-------------------|
+| API        | http://localhost:8080        | —                 |
+| Health     | http://localhost:8080/health | —                 |
+| Metrics    | http://localhost:8080/metrics| —                 |
+| Prometheus | http://localhost:9090        | —                 |
+| Grafana    | http://localhost:3000        | `admin` / `admin` |
+
+### Локальная разработка
+
+```bash
+# 1. Поднимаем только инфраструктуру (Kafka, Prometheus, Grafana)
+docker compose up -d kafka prometheus grafana
+
+# 2. Создаём топик search_events (идемпотентно, до старта consumer'а)
+docker compose run --rm kafka-init
+
+# 3. Запускаем сервис на хосте
+go run ./cmd/server
+
+# 4. В отдельном терминале — отправляем тестовые события
+go run ./cmd/producer
+```
+
+> ⚠️ При запуске сервиса на хосте Prometheus (scrape target `app:8080`) его не видит —
+> для сбора метрик используйте полный Docker-стек.
 
 ---
 
@@ -97,7 +115,9 @@ trending-topk/
 ├── monitoring/
 │   ├── prometheus.yml              # Конфиг Prometheus
 │   └── grafana/provisioning/       # Auto-provisioned datasources & dashboards
-├── docker-compose.yml              # Kafka KRaft + Prometheus + Grafana
+├── Dockerfile                      # Multi-stage сборка server + producer
+├── .dockerignore                   # Исключения для docker build context
+├── docker-compose.yml              # Kafka KRaft + app + Prometheus + Grafana
 ├── .github/workflows/ci.yml        # CI: build + vet + test -race
 ├── go.mod
 └── README.md

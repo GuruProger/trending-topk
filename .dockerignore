@@ -1,0 +1,11 @@
+.git
+.github
+bin
+*.md
+docker-compose*.yml
+monitoring
+.env
+coverage.out
+*.test
+.idea
+.vscode

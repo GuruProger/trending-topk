@@ -6,14 +6,16 @@ import (
 	"log"
 	"time"
 
+	"github.com/GuruProger/trending-topk/internal/config"
 	"github.com/GuruProger/trending-topk/internal/models"
 	"github.com/segmentio/kafka-go"
 )
 
 func main() {
+	cfg := config.Load()
 	writer := &kafka.Writer{
-		Addr:     kafka.TCP("localhost:9092"),
-		Topic:    "search_events",
+		Addr:     kafka.TCP(cfg.Kafka.Brokers...),
+		Topic:    cfg.Kafka.Topic,
 		Balancer: &kafka.LeastBytes{},
 	}
 	defer func() {
