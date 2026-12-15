@@ -19,11 +19,12 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/api/v1/trending", h.getTrending)
 	r.Get("/health", h.healthCheck)
 
-	r.Route("/api/v1/stoplist", func(r chi.Router) {
-		r.Get("/", h.getStopList)
-		r.Post("/", h.addToStopList)
-		r.Delete("/", h.removeFromStopList)
-	})
+	// Регистрируем эндпоинты стоп-листа как со слешем на конце, так и без него.
+	for _, pattern := range []string{"/api/v1/stoplist/", "/api/v1/stoplist"} {
+		r.Get(pattern, h.getStopList)
+		r.Post(pattern, h.addToStopList)
+		r.Delete(pattern, h.removeFromStopList)
+	}
 }
 
 func (h *Handler) healthCheck(w http.ResponseWriter, r *http.Request) {

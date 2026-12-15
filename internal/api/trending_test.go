@@ -23,8 +23,6 @@ type trendingResponse struct {
 }
 
 // newTestRouter собирает роутер так же, как cmd/server/main.go.
-// Используем реальное RingBufferStorage, а не мок: обработчики стоп-листа
-// делают type assertion к *storage.RingBufferStorage.
 func newTestRouter() (chi.Router, *storage.RingBufferStorage) {
 	store := storage.NewRingBufferStorage(5*time.Minute, time.Second)
 	handler := api.NewHandler(store)

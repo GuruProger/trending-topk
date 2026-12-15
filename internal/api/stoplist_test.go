@@ -88,3 +88,31 @@ func TestStopList_Validation(t *testing.T) {
 		})
 	}
 }
+
+func TestStopList_WorksWithoutTrailingSlash(t *testing.T) {
+	r, _ := newTestRouter()
+
+	w := serve(r, http.MethodPost, "/api/v1/stoplist", `{"word":"casino"}`)
+	require.Equal(t, http.StatusCreated, w.Code)
+
+	w = serve(r, http.MethodGet, "/api/v1/stoplist", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	list := decodeStopList(t, w)
+	assert.Equal(t, []string{"casino"}, list.Words)
+
+	w = serve(r, http.MethodDelete, "/api/v1/stoplist", `{"word":"casino"}`)
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestStopList_ReturnsWordsSorted(t *testing.T) {
+	r, _ := newTestRouter()
+
+	for _, word := range []string{"spam", "ads", "casino"} {
+		w := serve(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"`+word+`"}`)
+		require.Equal(t, http.StatusCreated, w.Code)
+	}
+
+	w := serve(r, http.MethodGet, "/api/v1/stoplist/", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, []string{"ads", "casino", "spam"}, decodeStopList(t, w).Words)
+}

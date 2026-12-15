@@ -5,19 +5,10 @@ import (
 	"log"
 	"net/http"
 	"strings"
-
-	"github.com/GuruProger/trending-topk/internal/storage"
 )
 
 func (h *Handler) getStopList(w http.ResponseWriter, r *http.Request) {
-	store, ok := h.storage.(*storage.RingBufferStorage)
-	if !ok {
-		log.Printf("Ошибка приведения типа хранилища к RingBufferStorage")
-		http.Error(w, "Хранилище не поддерживает стоп-лист", http.StatusInternalServerError)
-		return
-	}
-
-	words := store.GetStopList().GetAll()
+	words := h.storage.GetStopList().GetAll()
 
 	w.Header().Set("Content-Type", "application/json")
 
@@ -46,14 +37,7 @@ func (h *Handler) addToStopList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	store, ok := h.storage.(*storage.RingBufferStorage)
-	if !ok {
-		log.Printf("Ошибка приведения типа хранилища к RingBufferStorage")
-		http.Error(w, "Хранилище не поддерживает стоп-лист", http.StatusInternalServerError)
-		return
-	}
-
-	store.GetStopList().Add(word)
+	h.storage.GetStopList().Add(word)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -83,14 +67,7 @@ func (h *Handler) removeFromStopList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	store, ok := h.storage.(*storage.RingBufferStorage)
-	if !ok {
-		log.Printf("Ошибка приведения типа хранилища к RingBufferStorage")
-		http.Error(w, "Хранилище не поддерживает стоп-лист", http.StatusInternalServerError)
-		return
-	}
-
-	store.GetStopList().Remove(word)
+	h.storage.GetStopList().Remove(word)
 
 	w.Header().Set("Content-Type", "application/json")
 

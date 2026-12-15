@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"sort"
 	"sync"
 
 	"github.com/GuruProger/trending-topk/internal/metrics"
@@ -55,5 +56,7 @@ func (s *StopList) GetAll() []string {
 	for word := range s.words {
 		result = append(result, word)
 	}
+	// Детерминированный порядок ответа API и стабильные тесты.
+	sort.Strings(result)
 	return result
 }
