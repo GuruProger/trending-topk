@@ -2,7 +2,6 @@ package consumer
 
 import (
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -55,16 +54,35 @@ func TestValidateAndNormalize_InvalidTimestampIsReplacedWithNow(t *testing.T) {
 	}
 }
 
-func TestValidateAndNormalize_EmptyUserIDGetsAnonymousID(t *testing.T) {
+func TestValidateAndNormalize_EmptyUserIDStaysEmpty(t *testing.T) {
 	c := &KafkaConsumer{}
 
 	event := &models.SearchEvent{Query: "iphone", Timestamp: 123, UserID: ""}
 	require.True(t, c.validateAndNormalize(event))
 
-	require.True(t, strings.HasPrefix(event.UserID, "anon-"), "ожидался префикс anon-, получено %q", event.UserID)
-	suffix := strings.TrimPrefix(event.UserID, "anon-")
-	_, err := strconv.ParseInt(suffix, 10, 64)
-	assert.NoError(t, err, "суффикс anon-id должен быть числом (UnixNano)")
+	assert.Empty(t, event.UserID, "пустой user_id не должен заменяться синтетическим уникальным ID")
+}
+
+func TestValidateAndNormalize_FutureTimestampIsClampedToNow(t *testing.T) {
+	c := &KafkaConsumer{}
+
+	before := time.Now().UnixMilli()
+	event := &models.SearchEvent{
+		Query:     "iphone",
+		Timestamp: time.Now().Add(365 * 24 * time.Hour).UnixMilli(),
+		UserID:    "user-1",
+	}
+	require.True(t, c.validateAndNormalize(event))
+	after := time.Now().UnixMilli()
+
+	assert.GreaterOrEqual(t, event.Timestamp, before, "timestamp из будущего должен клампиться к текущему времени")
+	assert.LessOrEqual(t, event.Timestamp, after)
+
+	// Небольшое опережение в пределах допустимого skew сохраняется как есть.
+	skewed := time.Now().Add(30 * time.Second).UnixMilli()
+	event2 := &models.SearchEvent{Query: "iphone", Timestamp: skewed, UserID: "user-1"}
+	require.True(t, c.validateAndNormalize(event2))
+	assert.Equal(t, skewed, event2.Timestamp)
 }
 
 func TestValidateAndNormalize_ValidEventIsUnchanged(t *testing.T) {

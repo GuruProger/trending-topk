@@ -30,6 +30,10 @@ type RingBufferStorage struct {
 	cacheValidUntil time.Time
 	cacheTTL        time.Duration
 
+	// rebuildDone закрывается, когда текущая пересборка кэша завершена.
+	// Пока он не nil, остальные читатели ждут вместо повторной пересборки (single-flight).
+	rebuildDone chan struct{}
+
 	// Стоп-лист для фильтрации нежелательных запросов
 	stopList *StopList
 
@@ -43,11 +47,25 @@ type cachedEntry struct {
 }
 
 func NewRingBufferStorage(windowSize, bucketSize time.Duration) *RingBufferStorage {
+	return NewRingBufferStorageWithOptions(windowSize, bucketSize, DefaultOptions())
+}
+
+// NewRingBufferStorageWithOptions создает хранилище с явно заданными параметрами.
+// Нулевые/отрицательные значения заменяются значениями по умолчанию.
+func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts Options) *RingBufferStorage {
 	if bucketSize != time.Second {
 		bucketSize = time.Second
 	}
 
+	defaults := DefaultOptions()
+	if opts.CacheTTL <= 0 {
+		opts.CacheTTL = defaults.CacheTTL
+	}
+
 	bucketCount := int(windowSize / bucketSize)
+	if bucketCount < 1 {
+		bucketCount = 1
+	}
 	buckets := make([]*Bucket, bucketCount)
 	for i := range buckets {
 		buckets[i] = &Bucket{
@@ -60,11 +78,10 @@ func NewRingBufferStorage(windowSize, bucketSize time.Duration) *RingBufferStora
 		buckets:     buckets,
 		bucketCount: bucketCount,
 		aggregated:  make(map[string]int),
-		cacheTTL:    500 * time.Millisecond,
+		cacheTTL:    opts.CacheTTL,
 
 		stopList: NewStopList(),
-		// Кэш на 100000 пар, 1 токен, восстановление за 10 секунд
-		antiBot: NewAntiBot(100000, 1, 10*time.Second),
+		antiBot:  NewAntiBotWithConfig(opts.AntiBot),
 	}
 }
 
@@ -90,22 +107,27 @@ func (s *RingBufferStorage) Add(event models.SearchEvent) {
 		s.currentSecond = eventSecond
 	}
 
-	// Событие старше скользящего окна - игнорируем
-	if eventSecond < s.currentSecond-int64(s.bucketCount) {
+	// Событие на границе окна или старше - игнорируем.
+	// Строгое <= важно: событие ровно на bucketCount секунд старше попало бы
+	// в тот же индекс кольца, что и текущая секунда, и затёрло бы свежие данные.
+	if eventSecond <= s.currentSecond-int64(s.bucketCount) {
 		metrics.EventsProcessedTotal.WithLabelValues("outdated").Inc()
 		return
 	}
 
-	if eventSecond < s.currentSecond {
-		s.incrementBucket(eventSecond, event.Query)
-		metrics.EventsProcessedTotal.WithLabelValues("accepted").Inc()
-		return
+	if eventSecond > s.currentSecond {
+		// Событие из далекого будущего (или долгий простой consumer'а):
+		// всё, что есть в окне, относительно него уже устарело, поэтому
+		// сбрасываем окно целиком, не проходя циклом миллионы секунд под мьютексом.
+		if eventSecond-s.currentSecond >= int64(s.bucketCount) {
+			s.resetWindow(eventSecond)
+		} else {
+			for sec := s.currentSecond + 1; sec <= eventSecond; sec++ {
+				s.moveToNewBucket(sec)
+			}
+			s.currentSecond = eventSecond
+		}
 	}
-
-	for sec := s.currentSecond + 1; sec <= eventSecond; sec++ {
-		s.moveToNewBucket(sec)
-	}
-	s.currentSecond = eventSecond
 
 	s.incrementBucket(eventSecond, event.Query)
 	metrics.EventsProcessedTotal.WithLabelValues("accepted").Inc()
@@ -154,6 +176,20 @@ func (s *RingBufferStorage) moveToNewBucket(newSecond int64) {
 	bucket.Queries = make(map[string]int)
 }
 
+// resetWindow полностью очищает окно и переводит его на секунду newSecond.
+// Используется при скачке timestamp больше размера окна.
+func (s *RingBufferStorage) resetWindow(newSecond int64) {
+	for _, bucket := range s.buckets {
+		bucket.Timestamp = -1
+		bucket.Queries = make(map[string]int)
+	}
+	s.aggregated = make(map[string]int)
+	s.totalEvents = 0
+	s.currentSecond = newSecond
+	metrics.UniqueQueriesCount.Set(0)
+	metrics.TotalEventsCount.Set(0)
+}
+
 // clearBucket вычитает старые значения из глобального счетчика перед повторным использованием интервала
 func (s *RingBufferStorage) clearBucket(bucket *Bucket) {
 	if bucket.Timestamp == -1 {
@@ -178,19 +214,43 @@ func (s *RingBufferStorage) clearBucket(bucket *Bucket) {
 }
 
 func (s *RingBufferStorage) GetTop(limit int) []string {
-	s.mu.RLock()
-	if time.Now().Before(s.cacheValidUntil) && len(s.cachedTop) > 0 {
-		result := s.copyTopLocked(limit)
+	for {
+		// Быстрый путь: кэш валиден (в том числе если он пустой).
+		s.mu.RLock()
+		if time.Now().Before(s.cacheValidUntil) {
+			result := s.copyTopLocked(limit)
+			s.mu.RUnlock()
+			return result
+		}
 		s.mu.RUnlock()
-		return result
-	}
-	s.mu.RUnlock()
 
-	return s.rebuildCache(limit)
+		s.mu.Lock()
+		// Повторная проверка под write-lock: возможно, кэш уже пересобрали.
+		if time.Now().Before(s.cacheValidUntil) {
+			result := s.copyTopLocked(limit)
+			s.mu.Unlock()
+			return result
+		}
+		// Кто-то уже пересобирает кэш - ждем его и пробуем снова.
+		if s.rebuildDone != nil {
+			done := s.rebuildDone
+			s.mu.Unlock()
+			<-done
+			continue
+		}
+		done := make(chan struct{})
+		s.rebuildDone = done
+		s.mu.Unlock()
+
+		return s.rebuildCache(limit, done)
+	}
 }
 
 func (s *RingBufferStorage) copyTopLocked(limit int) []string {
 	n := limit
+	if n < 0 {
+		n = 0
+	}
 	if n > len(s.cachedTop) {
 		n = len(s.cachedTop)
 	}
@@ -203,10 +263,18 @@ func (s *RingBufferStorage) copyTopLocked(limit int) []string {
 
 // rebuildCache - самая тяжелая операция в системе.
 // Измеряем её длительность через гистограмму, чтобы вовремя заметить деградацию.
-func (s *RingBufferStorage) rebuildCache(limit int) []string {
+// Вызывается только лидером (GetTop выставил s.rebuildDone); по завершении
+// закрывает done, отпуская ожидающих читателей.
+func (s *RingBufferStorage) rebuildCache(limit int, done chan struct{}) (result []string) {
 	start := time.Now()
 	defer func() {
 		metrics.CacheRebuildDuration.Observe(time.Since(start).Seconds())
+	}()
+	defer func() {
+		s.mu.Lock()
+		s.rebuildDone = nil
+		s.mu.Unlock()
+		close(done)
 	}()
 
 	s.mu.Lock()
@@ -255,10 +323,13 @@ func (s *RingBufferStorage) rebuildCache(limit int) []string {
 	s.mu.Unlock()
 
 	n := limit
+	if n < 0 {
+		n = 0
+	}
 	if n > len(entries) {
 		n = len(entries)
 	}
-	result := make([]string, n)
+	result = make([]string, n)
 	for i := 0; i < n; i++ {
 		result[i] = entries[i].Query
 	}

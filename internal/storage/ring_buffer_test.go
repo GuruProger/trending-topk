@@ -5,10 +5,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GuruProger/trending-topk/internal/metrics"
 	"github.com/GuruProger/trending-topk/internal/models"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func cacheRebuildCount(t *testing.T) uint64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, metrics.CacheRebuildDuration.Write(&m))
+	return m.GetHistogram().GetSampleCount()
+}
 
 func TestRingBufferStorage_BasicAddAndGetTop(t *testing.T) {
 	storage := NewRingBufferStorage(5*time.Minute, time.Second)
@@ -58,8 +67,16 @@ func TestRingBufferStorage_StopListIntegration(t *testing.T) {
 	assert.Equal(t, "allowed", top[0], "Заблокированное слово не должно попасть в топ")
 }
 
+// helper для тестов ring buffer с кастомными параметрами анти-бота.
+func newStorageWithAntiBot(maxTokens int, refillInterval time.Duration) *RingBufferStorage {
+	opts := DefaultOptions()
+	opts.AntiBot.MaxTokens = maxTokens
+	opts.AntiBot.RefillInterval = refillInterval
+	return NewRingBufferStorageWithOptions(5*time.Minute, time.Second, opts)
+}
+
 func TestRingBufferStorage_AntiBotIntegration(t *testing.T) {
-	storage := NewRingBufferStorage(5*time.Minute, time.Second)
+	storage := newStorageWithAntiBot(1, 10*time.Second)
 
 	// Первый запрос проходит
 	storage.Add(models.SearchEvent{Query: "iphone", Timestamp: time.Now().UnixMilli(), UserID: "user1"})
@@ -168,6 +185,23 @@ func TestRingBufferStorage_BucketRotation(t *testing.T) {
 	assert.Equal(t, "query2", top[0], "Старое событие должно быть вытеснено")
 }
 
+func TestRingBufferStorage_SlidingWindowEviction(t *testing.T) {
+	storage := NewRingBufferStorage(10*time.Second, time.Second)
+
+	base := time.Now().Unix()
+	storage.Add(models.SearchEvent{Query: "old", Timestamp: base * 1000, UserID: "user-1"})
+	storage.Add(models.SearchEvent{Query: "mid", Timestamp: (base + 5) * 1000, UserID: "user-2"})
+	storage.Add(models.SearchEvent{Query: "new", Timestamp: (base + 10) * 1000, UserID: "user-3"})
+
+	top := storage.GetTop(10)
+	assert.Equal(t, []string{"mid", "new"}, top, "событие старше окна должно быть вытеснено при прокрутке бакета")
+
+	storage.mu.RLock()
+	_, oldPresent := storage.aggregated["old"]
+	storage.mu.RUnlock()
+	assert.False(t, oldPresent)
+}
+
 func TestRingBufferStorage_SameQueryMultipleUsers(t *testing.T) {
 	storage := NewRingBufferStorage(5*time.Minute, time.Second)
 
@@ -252,7 +286,7 @@ func TestRingBufferStorage_GetTop_ConcurrentAccess(t *testing.T) {
 }
 
 func TestRingBufferStorage_IncrementalAggregation(t *testing.T) {
-	storage := NewRingBufferStorage(5*time.Minute, time.Second)
+	storage := newStorageWithAntiBot(1, 10*time.Second)
 
 	// Добавляем одно и то же событие 100 раз
 	for i := 0; i < 100; i++ {
@@ -270,4 +304,88 @@ func TestRingBufferStorage_IncrementalAggregation(t *testing.T) {
 
 	// Должно быть 10 (по одному от каждого пользователя, анти-бот не дает больше)
 	assert.Equal(t, 10, count, "Инкрементальная агрегация должна работать корректно")
+}
+
+func TestRingBufferStorage_FarFutureEventResetsWindowWithoutHang(t *testing.T) {
+	storage := NewRingBufferStorage(10*time.Second, time.Second)
+
+	now := time.Now()
+	storage.Add(models.SearchEvent{Query: "fresh", Timestamp: now.UnixMilli(), UserID: "user-1"})
+
+	// Одно событие на год вперед не должно вешать сервис на миллионах итераций.
+	storage.Add(models.SearchEvent{
+		Query:     "future",
+		Timestamp: now.Add(365 * 24 * time.Hour).UnixMilli(),
+		UserID:    "user-2",
+	})
+
+	top := storage.GetTop(10)
+	assert.Equal(t, []string{"future"}, top, "старое окно должно быть сброшено далеким будущим событием")
+
+	storage.mu.RLock()
+	_, oldStillThere := storage.aggregated["fresh"]
+	storage.mu.RUnlock()
+	assert.False(t, oldStillThere)
+}
+
+func TestRingBufferStorage_WindowBoundaryDoesNotWipeCurrentSecond(t *testing.T) {
+	storage := NewRingBufferStorage(10*time.Second, time.Second)
+
+	base := time.Now().Unix()
+	freshTs := base * 1000
+	boundaryTs := (base - 10) * 1000 // ровно bucketCount секунд назад
+
+	storage.Add(models.SearchEvent{Query: "fresh", Timestamp: freshTs, UserID: "user-1"})
+	storage.Add(models.SearchEvent{Query: "boundary", Timestamp: boundaryTs, UserID: "user-2"})
+
+	top := storage.GetTop(10)
+	assert.Equal(t, []string{"fresh"}, top, "событие ровно на границе окна должно быть отброшено, не затирая свежую секунду")
+
+	storage.mu.RLock()
+	count := storage.aggregated["fresh"]
+	_, boundaryPresent := storage.aggregated["boundary"]
+	storage.mu.RUnlock()
+	assert.Equal(t, 1, count, "данные текущей секунды должны сохраниться")
+	assert.False(t, boundaryPresent)
+}
+
+func TestRingBufferStorage_EmptyResultIsCached(t *testing.T) {
+	storage := NewRingBufferStorage(5*time.Minute, time.Second)
+
+	before := cacheRebuildCount(t)
+	assert.Empty(t, storage.GetTop(10))
+	assert.Equal(t, before+1, cacheRebuildCount(t))
+
+	// Повторный запрос к пустому хранилищу должен обслуживаться кэшем без пересборки.
+	assert.Empty(t, storage.GetTop(10))
+	assert.Equal(t, before+1, cacheRebuildCount(t), "пустой результат тоже должен кэшироваться")
+}
+
+func TestRingBufferStorage_ConcurrentGetTopSingleFlight(t *testing.T) {
+	storage := NewRingBufferStorage(5*time.Minute, time.Second)
+	now := time.Now().UnixMilli()
+	for i := 0; i < 50; i++ {
+		storage.Add(models.SearchEvent{
+			Query:     "query-" + string(rune('a'+i%26)),
+			Timestamp: now,
+			UserID:    "user-" + string(rune('a'+i)),
+		})
+	}
+
+	before := cacheRebuildCount(t)
+	const goroutines = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = storage.GetTop(10)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	assert.Equal(t, before+1, cacheRebuildCount(t), "параллельные читатели должны пересобирать кэш только один раз")
 }

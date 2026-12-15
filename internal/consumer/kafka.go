@@ -3,7 +3,6 @@ package consumer
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log"
 	"time"
 
@@ -12,6 +11,12 @@ import (
 	"github.com/GuruProger/trending-topk/internal/storage"
 	"github.com/segmentio/kafka-go"
 )
+
+// maxFutureSkew — максимально допустимое опережение timestamp события
+// относительно часов сервера. Всё, что дальше, клампится к текущему времени:
+// иначе одно «событие из будущего» сдвигает окно и ломает скользящую агрегацию
+// (или вешает Add на миллионах итераций).
+const maxFutureSkew = 60 * time.Second
 
 type KafkaConsumer struct {
 	reader  *kafka.Reader
@@ -92,17 +97,19 @@ func (c *KafkaConsumer) validateAndNormalize(event *models.SearchEvent) bool {
 		return false
 	}
 
+	now := time.Now()
 	// Если timestamp невалидный (например, смежный сервис не проставил его), используем текущее время.
 	// Это лучше, чем отбрасывать событие целиком, потому что сам факт поиска важен для топа.
 	if event.Timestamp <= 0 {
-		event.Timestamp = time.Now().UnixMilli()
+		event.Timestamp = now.UnixMilli()
+	} else if event.Timestamp > now.Add(maxFutureSkew).UnixMilli() {
+		// Защита от битых/злонамеренных timestamp из будущего.
+		event.Timestamp = now.UnixMilli()
 	}
 
-	//Присваиваем id для пользователя без id
-	if event.UserID == "" {
-		event.UserID = fmt.Sprintf("anon-%d", time.Now().UnixNano())
-	}
-
+	// Пустой user_id не заменяем синтетическим уникальным ID:
+	// иначе анти-бот не видит анонимов, а LRU-кэш забивается уникальными ключами.
+	// Анти-бот пропускает события без user_id (см. AntiBot.Allow).
 	return true
 }
 
