@@ -25,7 +25,15 @@ func main() {
 	cfg := config.Load()
 
 	// Инициализация хранилища
-	store := storage.NewStorage(cfg.Storage.WindowSize, cfg.Storage.BucketSize)
+	store := storage.NewStorage(cfg.Storage.WindowSize, cfg.Storage.BucketSize, storage.Options{
+		CacheTTL: cfg.Storage.CacheTTL,
+		AntiBot: storage.AntiBotConfig{
+			CacheSize:      cfg.Storage.AntiBot.CacheSize,
+			MaxTokens:      cfg.Storage.AntiBot.MaxTokens,
+			RefillInterval: cfg.Storage.AntiBot.RefillInterval,
+			TTL:            cfg.Storage.AntiBot.TTL,
+		},
+	})
 
 	// Инициализация Kafka consumer
 	kafkaConsumer := consumer.NewKafkaConsumer(

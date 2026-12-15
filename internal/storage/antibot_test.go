@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,4 +179,49 @@ func TestAntiBot_TokenCap(t *testing.T) {
 	assert.True(t, ab.Allow("user1", "iphone"))
 	assert.True(t, ab.Allow("user1", "iphone"))
 	assert.False(t, ab.Allow("user1", "iphone"), "Токены не должны накапливаться больше максимума")
+}
+
+func TestAntiBot_ZeroConfigUsesDefaults(t *testing.T) {
+	ab := NewAntiBotWithConfig(AntiBotConfig{})
+
+	assert.Equal(t, 3, ab.maxTokens)
+	assert.Equal(t, 2*time.Second, ab.refillInterval)
+	assert.True(t, ab.Allow("user1", "iphone"))
+}
+
+func TestAntiBot_EmptyUserIDIsNotLimitedAndDoesNotPolluteCache(t *testing.T) {
+	ab := NewAntiBot(1000, 1, 10*time.Second)
+
+	for i := 0; i < 5; i++ {
+		assert.True(t, ab.Allow("", "iphone"), "события без user_id не должны блокироваться")
+	}
+
+	assert.Equal(t, 0, ab.cache.Len(), "анонимные события не должны засорять LRU-кэш")
+	total, blocked := ab.Stats()
+	assert.Equal(t, int64(5), total)
+	assert.Zero(t, blocked)
+}
+
+func TestAntiBot_ConcurrentFirstRequestOnlyOneAllowed(t *testing.T) {
+	ab := NewAntiBot(1000, 1, 10*time.Second)
+
+	const goroutines = 64
+	start := make(chan struct{})
+	var allowed atomic.Int64
+	var wg sync.WaitGroup
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if ab.Allow("same-user", "same-query") {
+				allowed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	assert.Equal(t, int64(1), allowed.Load(), "при 1 токене параллельные первые запросы должны получить разрешение только один раз")
 }

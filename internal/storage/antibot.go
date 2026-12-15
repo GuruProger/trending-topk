@@ -24,6 +24,11 @@ type AntiBot struct {
 	// Используем atomic, чтобы не блокировать горячий путь мьютексами.
 	totalRequests   atomic.Int64
 	blockedRequests atomic.Int64
+
+	// createMu сериализует только создание новых корзин при промахе кэша,
+	// чтобы два параллельных первых запроса не создали два разных bucket
+	// и оба не получили разрешение. Попадания в кэш идут без этого мьютекса.
+	createMu sync.Mutex
 }
 
 type tokenBucket struct {
@@ -35,36 +40,75 @@ type tokenBucket struct {
 // NewAntiBot создает экземпляр анти-бота с заданными параметрами.
 // cacheSize - максимальное количество отслеживаемых пар (userID, query).
 // При превышении старые записи автоматически вытесняются.
+// TTL записи в LRU-кэше равен размеру скользящего окна (5 минут).
 func NewAntiBot(cacheSize int, maxTokens int, refillInterval time.Duration) *AntiBot {
-	// TTL 5 минут соответствует размеру sliding window.
-	// Если пользователь не делал запросов 5 минут, его данные удаляются.
-	cache := lru.NewLRU[string, *tokenBucket](cacheSize, nil, 5*time.Minute)
+	return NewAntiBotWithConfig(AntiBotConfig{
+		CacheSize:      cacheSize,
+		MaxTokens:      maxTokens,
+		RefillInterval: refillInterval,
+		TTL:            5 * time.Minute,
+	})
+}
+
+// NewAntiBotWithConfig создает экземпляр анти-бота с полным набором параметров.
+func NewAntiBotWithConfig(cfg AntiBotConfig) *AntiBot {
+	defaults := DefaultOptions().AntiBot
+	if cfg.CacheSize <= 0 {
+		cfg.CacheSize = defaults.CacheSize
+	}
+	if cfg.MaxTokens <= 0 {
+		cfg.MaxTokens = defaults.MaxTokens
+	}
+	if cfg.RefillInterval <= 0 {
+		cfg.RefillInterval = defaults.RefillInterval
+	}
+	if cfg.TTL <= 0 {
+		cfg.TTL = defaults.TTL
+	}
+
+	// TTL соответствует размеру sliding window:
+	// если пользователь не делал запросов 5 минут, его данные удаляются.
+	cache := lru.NewLRU[string, *tokenBucket](cfg.CacheSize, nil, cfg.TTL)
 
 	return &AntiBot{
 		cache:          cache,
-		maxTokens:      maxTokens,
-		refillInterval: refillInterval,
+		maxTokens:      cfg.MaxTokens,
+		refillInterval: cfg.RefillInterval,
 	}
 }
 
 // Allow проверяет, разрешен ли запрос от пользователя.
 // Возвращает true, если запрос следует принять, false - если это накрутка.
+//
+// События без user_id не лимитируются: без стабильного идентификатора
+// отслеживать частоту одного пользователя невозможно, а синтетический
+// уникальный ID на каждое событие лишь забивал бы LRU-кэш.
 func (ab *AntiBot) Allow(userID, query string) bool {
 	ab.totalRequests.Add(1)
+
+	if userID == "" {
+		return true
+	}
 
 	key := userID + ":" + query
 
 	bucket, ok := ab.cache.Get(key)
 	if !ok {
-		// Первый запрос от этого пользователя - создаем полную корзину токенов
-		bucket = &tokenBucket{
-			tokens:     ab.maxTokens,
-			lastRefill: time.Now(),
-		}
-		ab.cache.Add(key, bucket)
+		// Первый запрос от этого пользователя - создаем полную корзину токенов.
+		// Двойная проверка под createMu исключает гонку создания двух разных корзин.
+		ab.createMu.Lock()
+		bucket, ok = ab.cache.Get(key)
+		if !ok {
+			bucket = &tokenBucket{
+				tokens:     ab.maxTokens,
+				lastRefill: time.Now(),
+			}
+			ab.cache.Add(key, bucket)
 
-		// Обновляем метрику размера кэша при добавлении новой записи
-		metrics.AntiBotCacheSize.Set(float64(ab.cache.Len()))
+			// Обновляем метрику размера кэша при добавлении новой записи
+			metrics.AntiBotCacheSize.Set(float64(ab.cache.Len()))
+		}
+		ab.createMu.Unlock()
 	}
 
 	bucket.mu.Lock()
