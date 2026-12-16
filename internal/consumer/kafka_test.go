@@ -1,17 +1,23 @@
 package consumer
 
 import (
+	"context"
+	"errors"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/GuruProger/trending-topk/internal/metrics"
-	"github.com/GuruProger/trending-topk/internal/models"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/GuruProger/trending-topk/internal/metrics"
+	"github.com/GuruProger/trending-topk/internal/models"
+	"github.com/GuruProger/trending-topk/internal/storage"
 )
 
 // validateAndNormalize — приватный метод, поэтому тест лежит в package consumer.
@@ -101,9 +107,201 @@ func TestValidateAndNormalize_ValidEventIsUnchanged(t *testing.T) {
 	assert.Equal(t, user, event.UserID)
 }
 
+func TestKafkaConsumer_DeduplicatesEventID(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+	WithDedupCacheSize(100)(c)
+
+	duplicateCounter := metrics.EventsProcessedTotal.WithLabelValues("duplicate")
+	before := counterValue(t, duplicateCounter)
+
+	msg := []byte(`{"event_id":"evt-1","query":"iphone","timestamp":1716800000000,"user_id":"u1"}`)
+	c.handleMessage(msg)
+	c.handleMessage(msg)
+
+	assert.Len(t, store.snapshot(), 1)
+	assert.Equal(t, before+1, counterValue(t, duplicateCounter))
+}
+
+func TestKafkaConsumer_WithoutEventIDDoesNotDeduplicate(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+	WithDedupCacheSize(100)(c)
+
+	msg := []byte(`{"query":"iphone","timestamp":1716800000000,"user_id":"u1"}`)
+	c.handleMessage(msg)
+	c.handleMessage(msg)
+
+	assert.Len(t, store.snapshot(), 2)
+}
+
+func TestKafkaConsumer_DedupCacheEvictsOldest(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+	WithDedupCacheSize(2)(c)
+
+	for _, id := range []string{"evt-1", "evt-2", "evt-3", "evt-1"} {
+		c.handleMessage([]byte(`{"event_id":"` + id + `","query":"iphone","timestamp":1716800000000,"user_id":"u1"}`))
+	}
+
+	assert.Len(t, store.snapshot(), 4, "вытесненный event_id может быть обработан повторно")
+}
+
 func TestNewKafkaConsumer_WiresStartOffset(t *testing.T) {
 	c := NewKafkaConsumer([]string{"127.0.0.1:9092"}, "search_events", "trending_service", kafka.FirstOffset, nil)
 	require.NotNil(t, c)
 
-	assert.Equal(t, kafka.FirstOffset, c.reader.Config().StartOffset)
+	assert.Equal(t, kafka.FirstOffset, c.reader.(*kafka.Reader).Config().StartOffset)
+	assert.NotNil(t, c.dedup)
+}
+
+// recordingStorage записывает события, дошедшие до storage.Add.
+type recordingStorage struct {
+	mu       sync.Mutex
+	events   []models.SearchEvent
+	stopList *storage.StopList
+}
+
+func newRecordingStorage() *recordingStorage {
+	return &recordingStorage{stopList: storage.NewStopList()}
+}
+
+func (r *recordingStorage) Add(event models.SearchEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+}
+
+func (r *recordingStorage) GetTop(int) []string { return nil }
+
+func (r *recordingStorage) GetStopList() *storage.StopList { return r.stopList }
+
+func (r *recordingStorage) snapshot() []models.SearchEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]models.SearchEvent(nil), r.events...)
+}
+
+func TestHandleMessage_InvalidJSONIsCountedAndSkipped(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+
+	counter := metrics.EventsProcessedTotal.WithLabelValues("invalid_json")
+	before := counterValue(t, counter)
+
+	c.handleMessage([]byte("{not json"))
+
+	assert.Equal(t, before+1, counterValue(t, counter))
+	assert.Empty(t, store.snapshot())
+}
+
+func TestHandleMessage_EmptyQueryIsSkipped(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+
+	c.handleMessage([]byte(`{"query":"","timestamp":1716800000000,"user_id":"u1"}`))
+
+	assert.Empty(t, store.snapshot())
+}
+
+func TestHandleMessage_DeliversNormalizedEvent(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+	before := time.Now().UnixMilli()
+
+	c.handleMessage([]byte(`{"query":"iphone 17","timestamp":0,"user_id":"u1"}`))
+	after := time.Now().UnixMilli()
+
+	events := store.snapshot()
+	require.Len(t, events, 1)
+	assert.Equal(t, "iphone 17", events[0].Query)
+	assert.Equal(t, "u1", events[0].UserID)
+	assert.GreaterOrEqual(t, events[0].Timestamp, before)
+	assert.LessOrEqual(t, events[0].Timestamp, after)
+}
+
+func TestHandleMessage_ClampsFutureTimestamp(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+	future := time.Now().Add(365 * 24 * time.Hour).UnixMilli()
+	before := time.Now().UnixMilli()
+
+	c.handleMessage([]byte(`{"query":"future","timestamp":` + strconv.FormatInt(future, 10) + `,"user_id":"u1"}`))
+	after := time.Now().UnixMilli()
+
+	events := store.snapshot()
+	require.Len(t, events, 1)
+	assert.GreaterOrEqual(t, events[0].Timestamp, before)
+	assert.LessOrEqual(t, events[0].Timestamp, after)
+}
+
+type readStep struct {
+	msg   kafka.Message
+	err   error
+	block bool
+}
+
+type fakeReader struct {
+	mu     sync.Mutex
+	steps  []readStep
+	closed atomic.Bool
+}
+
+func (f *fakeReader) ReadMessage(ctx context.Context) (kafka.Message, error) {
+	f.mu.Lock()
+	if len(f.steps) > 0 {
+		step := f.steps[0]
+		f.steps = f.steps[1:]
+		f.mu.Unlock()
+		if step.block {
+			<-ctx.Done()
+			return kafka.Message{}, ctx.Err()
+		}
+		return step.msg, step.err
+	}
+	f.mu.Unlock()
+	<-ctx.Done()
+	return kafka.Message{}, ctx.Err()
+}
+
+func (f *fakeReader) Close() error {
+	f.closed.Store(true)
+	return nil
+}
+
+func TestKafkaConsumer_StartProcessesMessagesAndStopsOnCancel(t *testing.T) {
+	store := newRecordingStorage()
+	reader := &fakeReader{steps: []readStep{
+		{msg: kafka.Message{Value: []byte("{broken")}},
+		{err: errors.New("temporary broker error")},
+		{msg: kafka.Message{Value: []byte(`{"query":"iphone","timestamp":1716800000000,"user_id":"u1"}`)}},
+		{block: true},
+	}}
+	c := &KafkaConsumer{reader: reader, storage: store}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Start(ctx) }()
+
+	require.Eventually(t, func() bool { return len(store.snapshot()) == 1 }, time.Second, 5*time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Start не завершился после отмены контекста")
+	}
+
+	events := store.snapshot()
+	require.Len(t, events, 1)
+	assert.Equal(t, "iphone", events[0].Query)
+}
+
+func TestKafkaConsumer_StopClosesReader(t *testing.T) {
+	reader := &fakeReader{}
+	c := &KafkaConsumer{reader: reader, storage: newRecordingStorage()}
+
+	require.NoError(t, c.Stop())
+	assert.True(t, reader.closed.Load())
 }

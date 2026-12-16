@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"time"
 
+	"github.com/segmentio/kafka-go"
+
 	"github.com/GuruProger/trending-topk/internal/config"
 	"github.com/GuruProger/trending-topk/internal/models"
-	"github.com/segmentio/kafka-go"
 )
 
 func main() {
@@ -68,6 +72,7 @@ func sendEvent(writer *kafka.Writer, query, userID string) {
 		Query:     query,
 		Timestamp: time.Now().UnixMilli(),
 		UserID:    userID,
+		EventID:   newEventID(),
 	}
 
 	data, _ := json.Marshal(event)
@@ -78,6 +83,14 @@ func sendEvent(writer *kafka.Writer, query, userID string) {
 	if err != nil {
 		log.Printf("Ошибка отправки: %v", err)
 	} else {
-		log.Printf("Отправлено: query='%s', user='%s'", event.Query, event.UserID)
+		log.Printf("Отправлено: query='%s', user='%s', event_id='%s'", event.Query, event.UserID, event.EventID)
 	}
+}
+
+func newEventID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("evt-%d", time.Now().UnixNano())
+	}
+	return "evt-" + hex.EncodeToString(buf[:])
 }
