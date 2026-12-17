@@ -5,8 +5,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/GuruProger/trending-topk/internal/metrics"
 	lru "github.com/hashicorp/golang-lru/v2/expirable"
+
+	"github.com/GuruProger/trending-topk/internal/metrics"
 )
 
 // AntiBot защищает от накруток поисковых запросов.

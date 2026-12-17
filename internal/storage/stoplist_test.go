@@ -1,8 +1,13 @@
 package storage
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -125,4 +130,72 @@ func TestStopList_SpecialCharacters(t *testing.T) {
 		sl.Add(word)
 		assert.True(t, sl.IsBlocked(word), "Слово со спецсимволами должно блокироваться")
 	}
+}
+
+func TestStopList_PersistenceRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "stoplist.json")
+
+	sl := NewStopListWithFile(path)
+	sl.Add("spam")
+	sl.Add("ads")
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var saved []string
+	require.NoError(t, json.Unmarshal(data, &saved))
+	assert.Equal(t, []string{"ads", "spam"}, saved)
+
+	reloaded := NewStopListWithFile(path)
+	assert.Equal(t, []string{"ads", "spam"}, reloaded.GetAll())
+
+	reloaded.Remove("ads")
+	reloadedAgain := NewStopListWithFile(path)
+	assert.Equal(t, []string{"spam"}, reloadedAgain.GetAll())
+}
+
+func TestStopList_MissingOrCorruptFileStartsEmpty(t *testing.T) {
+	dir := t.TempDir()
+
+	missing := NewStopListWithFile(filepath.Join(dir, "missing.json"))
+	assert.Empty(t, missing.GetAll())
+
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	require.NoError(t, os.WriteFile(corruptPath, []byte("{not json"), 0o600))
+	corrupt := NewStopListWithFile(corruptPath)
+	assert.Empty(t, corrupt.GetAll())
+}
+
+func TestStopList_ConcurrentPersistenceKeepsValidFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stoplist.json")
+	sl := NewStopListWithFile(path)
+
+	const workers = 20
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			sl.Add(fmt.Sprintf("word-%02d", id))
+		}(i)
+	}
+	wg.Wait()
+
+	reloaded := NewStopListWithFile(path)
+	assert.Len(t, reloaded.GetAll(), workers)
+}
+
+func TestNewStorage_LoadsPersistedStopList(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stoplist.json")
+
+	first := NewRingBufferStorageWithOptions(5*time.Minute, time.Second, Options{
+		CacheTTL:     500 * time.Millisecond,
+		StopListFile: path,
+	})
+	first.GetStopList().Add("casino")
+
+	second := NewRingBufferStorageWithOptions(5*time.Minute, time.Second, Options{
+		CacheTTL:     500 * time.Millisecond,
+		StopListFile: path,
+	})
+	assert.True(t, second.GetStopList().IsBlocked("casino"))
 }

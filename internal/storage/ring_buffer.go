@@ -19,12 +19,15 @@ type RingBufferStorage struct {
 
 	buckets     []*Bucket
 	bucketCount int
+	// bucketSeconds — длительность одного бакета в секундах (целое число).
+	// Все внутренние таймстемпы хранятся в номерах бакетов, а не в секундах.
+	bucketSeconds int64
 
 	aggregated map[string]int
 
 	totalEvents int64 // Сумма всех count в агрегаторе, для метрики TotalEventsCount
 
-	currentSecond int64
+	currentBucket int64
 
 	cachedTop       []cachedEntry
 	cacheValidUntil time.Time
@@ -51,11 +54,13 @@ func NewRingBufferStorage(windowSize, bucketSize time.Duration) *RingBufferStora
 }
 
 // NewRingBufferStorageWithOptions создает хранилище с явно заданными параметрами.
-// Нулевые/отрицательные значения заменяются значениями по умолчанию.
+// Нулевые/отрицательные значения заменяются значениями по умолчанию;
+// bucketSize не кратный секунде сбрасывается к 1s.
 func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts Options) *RingBufferStorage {
-	if bucketSize != time.Second {
+	if bucketSize < time.Second || bucketSize%time.Second != 0 {
 		bucketSize = time.Second
 	}
+	bucketSeconds := int64(bucketSize / time.Second)
 
 	defaults := DefaultOptions()
 	if opts.CacheTTL <= 0 {
@@ -75,12 +80,13 @@ func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts 
 	}
 
 	return &RingBufferStorage{
-		buckets:     buckets,
-		bucketCount: bucketCount,
-		aggregated:  make(map[string]int),
-		cacheTTL:    opts.CacheTTL,
+		buckets:       buckets,
+		bucketCount:   bucketCount,
+		bucketSeconds: bucketSeconds,
+		aggregated:    make(map[string]int),
+		cacheTTL:      opts.CacheTTL,
 
-		stopList: NewStopList(),
+		stopList: NewStopListWithFile(opts.StopListFile),
 		antiBot:  NewAntiBotWithConfig(opts.AntiBot),
 	}
 }
@@ -98,38 +104,38 @@ func (s *RingBufferStorage) Add(event models.SearchEvent) {
 		return
 	}
 
-	eventSecond := event.Timestamp / 1000
+	eventBucket := event.Timestamp / 1000 / s.bucketSeconds
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.currentSecond == 0 {
-		s.currentSecond = eventSecond
+	if s.currentBucket == 0 {
+		s.currentBucket = eventBucket
 	}
 
 	// Событие на границе окна или старше - игнорируем.
-	// Строгое <= важно: событие ровно на bucketCount секунд старше попало бы
-	// в тот же индекс кольца, что и текущая секунда, и затёрло бы свежие данные.
-	if eventSecond <= s.currentSecond-int64(s.bucketCount) {
+	// Строгое <= важно: событие ровно на bucketCount бакетов старше попало бы
+	// в тот же индекс кольца, что и текущий бакет, и затёрло бы свежие данные.
+	if eventBucket <= s.currentBucket-int64(s.bucketCount) {
 		metrics.EventsProcessedTotal.WithLabelValues("outdated").Inc()
 		return
 	}
 
-	if eventSecond > s.currentSecond {
+	if eventBucket > s.currentBucket {
 		// Событие из далекого будущего (или долгий простой consumer'а):
 		// всё, что есть в окне, относительно него уже устарело, поэтому
-		// сбрасываем окно целиком, не проходя циклом миллионы секунд под мьютексом.
-		if eventSecond-s.currentSecond >= int64(s.bucketCount) {
-			s.resetWindow(eventSecond)
+		// сбрасываем окно целиком, не проходя циклом миллионы бакетов под мьютексом.
+		if eventBucket-s.currentBucket >= int64(s.bucketCount) {
+			s.resetWindow(eventBucket)
 		} else {
-			for sec := s.currentSecond + 1; sec <= eventSecond; sec++ {
-				s.moveToNewBucket(sec)
+			for b := s.currentBucket + 1; b <= eventBucket; b++ {
+				s.moveToNewBucket(b)
 			}
-			s.currentSecond = eventSecond
+			s.currentBucket = eventBucket
 		}
 	}
 
-	s.incrementBucket(eventSecond, event.Query)
+	s.incrementBucket(eventBucket, event.Query)
 	metrics.EventsProcessedTotal.WithLabelValues("accepted").Inc()
 }
 
@@ -140,18 +146,18 @@ func (s *RingBufferStorage) GetStopList() *StopList {
 
 // incrementBucket добавляет событие в бакет и обновляет глобальный агрегатор.
 // Вместе с этим обновляем gauge-метрики, чтобы они отражали актуальное состояние памяти.
-func (s *RingBufferStorage) incrementBucket(second int64, query string) {
-	idx := int(second % int64(s.bucketCount))
+func (s *RingBufferStorage) incrementBucket(bucketNum int64, query string) {
+	idx := int(bucketNum % int64(s.bucketCount))
 	bucket := s.buckets[idx]
 
-	if bucket.Timestamp != second && bucket.Timestamp != -1 {
+	if bucket.Timestamp != bucketNum && bucket.Timestamp != -1 {
 		s.clearBucket(bucket)
-		bucket.Timestamp = second
+		bucket.Timestamp = bucketNum
 		bucket.Queries = make(map[string]int)
 	}
 
 	if bucket.Timestamp == -1 {
-		bucket.Timestamp = second
+		bucket.Timestamp = bucketNum
 	}
 
 	isNewQuery := s.aggregated[query] == 0
@@ -167,25 +173,25 @@ func (s *RingBufferStorage) incrementBucket(second int64, query string) {
 	metrics.TotalEventsCount.Set(float64(s.totalEvents))
 }
 
-func (s *RingBufferStorage) moveToNewBucket(newSecond int64) {
-	idx := int(newSecond % int64(s.bucketCount))
+func (s *RingBufferStorage) moveToNewBucket(newBucket int64) {
+	idx := int(newBucket % int64(s.bucketCount))
 	bucket := s.buckets[idx]
 	s.clearBucket(bucket)
 
-	bucket.Timestamp = newSecond
+	bucket.Timestamp = newBucket
 	bucket.Queries = make(map[string]int)
 }
 
-// resetWindow полностью очищает окно и переводит его на секунду newSecond.
+// resetWindow полностью очищает окно и переводит его на бакет newBucket.
 // Используется при скачке timestamp больше размера окна.
-func (s *RingBufferStorage) resetWindow(newSecond int64) {
+func (s *RingBufferStorage) resetWindow(newBucket int64) {
 	for _, bucket := range s.buckets {
 		bucket.Timestamp = -1
 		bucket.Queries = make(map[string]int)
 	}
 	s.aggregated = make(map[string]int)
 	s.totalEvents = 0
-	s.currentSecond = newSecond
+	s.currentBucket = newBucket
 	metrics.UniqueQueriesCount.Set(0)
 	metrics.TotalEventsCount.Set(0)
 }
@@ -280,24 +286,24 @@ func (s *RingBufferStorage) rebuildCache(limit int, done chan struct{}) (result 
 	s.mu.Lock()
 
 	// Очищаем устаревшие бакеты перед агрегацией
-	currentTime := time.Now().Unix()
-	cutoffTime := currentTime - int64(s.bucketCount)
+	currentBucket := time.Now().Unix() / s.bucketSeconds
+	cutoffBucket := currentBucket - int64(s.bucketCount)
 
-	// Продвигаем currentSecond вперед, если прошло много времени без событий.
-	// Начинаем с cutoffTime+1, а не с currentSecond+1: все бакеты старше окна
-	// будут очищены при переиспользовании индексов (за cutoffTime..currentTime
+	// Продвигаем currentBucket вперед, если прошло много времени без событий.
+	// Начинаем с cutoffBucket+1, а не с currentBucket+1: все бакеты старше окна
+	// будут очищены при переиспользовании индексов (за cutoffBucket..currentBucket
 	// проходит ровно bucketCount итераций, по одной на каждый индекс).
-	// Иначе холодный старт (currentSecond == 0) сканировал бы ~1.7 млрд секунд
+	// Иначе холодный старт (currentBucket == 0) сканировал бы ~1.7 млрд секунд
 	// с эпохи Unix, удерживая write-lock около секунды.
-	if currentTime > s.currentSecond {
-		firstSecond := s.currentSecond + 1
-		if firstSecond <= cutoffTime {
-			firstSecond = cutoffTime + 1
+	if currentBucket > s.currentBucket {
+		firstBucket := s.currentBucket + 1
+		if firstBucket <= cutoffBucket {
+			firstBucket = cutoffBucket + 1
 		}
-		for sec := firstSecond; sec <= currentTime; sec++ {
-			s.moveToNewBucket(sec)
+		for b := firstBucket; b <= currentBucket; b++ {
+			s.moveToNewBucket(b)
 		}
-		s.currentSecond = currentTime
+		s.currentBucket = currentBucket
 	}
 
 	snapshot := make(map[string]int, len(s.aggregated))

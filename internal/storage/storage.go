@@ -24,8 +24,9 @@ type AntiBotConfig struct {
 
 // Options задает настраиваемые параметры хранилища.
 type Options struct {
-	CacheTTL time.Duration
-	AntiBot  AntiBotConfig
+	CacheTTL     time.Duration
+	StopListFile string
+	AntiBot      AntiBotConfig
 }
 
 // DefaultOptions возвращает параметры по умолчанию.

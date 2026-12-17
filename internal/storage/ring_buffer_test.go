@@ -5,11 +5,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GuruProger/trending-topk/internal/metrics"
-	"github.com/GuruProger/trending-topk/internal/models"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/GuruProger/trending-topk/internal/metrics"
+	"github.com/GuruProger/trending-topk/internal/models"
 )
 
 func cacheRebuildCount(t *testing.T) uint64 {
@@ -183,6 +184,28 @@ func TestRingBufferStorage_BucketRotation(t *testing.T) {
 	top := storage.GetTop(10)
 	require.Len(t, top, 1)
 	assert.Equal(t, "query2", top[0], "Старое событие должно быть вытеснено")
+}
+
+func TestRingBufferStorage_CustomBucketSize(t *testing.T) {
+	// Окно 10 секунд, бакет 2 секунды => 5 бакетов.
+	storage := NewRingBufferStorage(10*time.Second, 2*time.Second)
+
+	base := time.Now().Unix()
+	// События в одном 2-секундном бакете агрегируются.
+	storage.Add(models.SearchEvent{Query: "same-bucket", Timestamp: (base/2*2)*1000 + 100, UserID: "user-1"})
+	storage.Add(models.SearchEvent{Query: "same-bucket", Timestamp: (base/2*2)*1000 + 1900, UserID: "user-2"})
+	// Событие через 6 секунд (3 бакета) попадает в другой бакет.
+	storage.Add(models.SearchEvent{Query: "later", Timestamp: (base/2*2 + 6) * 1000, UserID: "user-3"})
+
+	storage.mu.RLock()
+	assert.Equal(t, int64(2), storage.bucketSeconds)
+	assert.Equal(t, 5, storage.bucketCount)
+	count := storage.aggregated["same-bucket"]
+	storage.mu.RUnlock()
+	assert.Equal(t, 2, count)
+
+	top := storage.GetTop(10)
+	assert.Equal(t, []string{"same-bucket", "later"}, top)
 }
 
 func TestRingBufferStorage_SlidingWindowEviction(t *testing.T) {
