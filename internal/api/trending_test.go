@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GuruProger/trending-topk/internal/api"
-	"github.com/GuruProger/trending-topk/internal/models"
-	"github.com/GuruProger/trending-topk/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/GuruProger/trending-topk/internal/api"
+	"github.com/GuruProger/trending-topk/internal/models"
+	"github.com/GuruProger/trending-topk/internal/storage"
 )
 
 type trendingResponse struct {
@@ -132,7 +133,10 @@ func TestTrendingHandler_InvalidLimit(t *testing.T) {
 			w := serve(r, http.MethodGet, "/api/v1/trending?limit="+limit, "")
 
 			require.Equal(t, http.StatusBadRequest, w.Code)
-			assert.Contains(t, w.Body.String(), "Invalid limit parameter")
+			assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, "Invalid limit parameter", resp["error"])
 		})
 	}
 }

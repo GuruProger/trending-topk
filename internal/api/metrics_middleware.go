@@ -5,9 +5,10 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/GuruProger/trending-topk/internal/metrics"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/GuruProger/trending-topk/internal/metrics"
 )
 
 // excludedPaths содержит служебные эндпоинты, которые не должны попадать в бизнес-метрики API.

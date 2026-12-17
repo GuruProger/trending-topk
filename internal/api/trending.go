@@ -15,7 +15,7 @@ func (h *Handler) getTrending(w http.ResponseWriter, r *http.Request) {
 
 	limit, err := strconv.Atoi(limitStr)
 	if err != nil || limit < 1 {
-		http.Error(w, "Invalid limit parameter", http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "Invalid limit parameter")
 		return
 	}
 

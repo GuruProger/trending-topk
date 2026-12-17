@@ -4,12 +4,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/GuruProger/trending-topk/internal/models"
+	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/GuruProger/trending-topk/internal/api"
+	"github.com/GuruProger/trending-topk/internal/models"
+	"github.com/GuruProger/trending-topk/internal/storage"
 )
 
 type stopListResponse struct {
@@ -115,4 +120,82 @@ func TestStopList_ReturnsWordsSorted(t *testing.T) {
 	w := serve(r, http.MethodGet, "/api/v1/stoplist/", "")
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, []string{"ads", "casino", "spam"}, decodeStopList(t, w).Words)
+}
+
+func newRouterWithToken(token string) (chi.Router, *storage.RingBufferStorage) {
+	store := storage.NewRingBufferStorage(5*time.Minute, time.Second)
+	handler := api.NewHandler(store, api.WithAPIToken(token))
+	r := chi.NewRouter()
+	handler.RegisterRoutes(r)
+	return r, store
+}
+
+func serveWithAuth(r http.Handler, method, target, body, authHeader string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestStopList_WriteAuthWithAPIToken(t *testing.T) {
+	r, _ := newRouterWithToken("s3cret")
+
+	// GET остается публичным.
+	w := serve(r, http.MethodGet, "/api/v1/stoplist/", "")
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// POST без токена и с неверным токеном отклоняется.
+	for _, tc := range []struct {
+		name string
+		auth string
+	}{
+		{"missing header", ""},
+		{"wrong scheme", "Basic s3cret"},
+		{"wrong token", "Bearer wrong"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := serveWithAuth(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"spam"}`, tc.auth)
+			require.Equal(t, http.StatusUnauthorized, w.Code)
+			assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+
+			var resp map[string]string
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, "Unauthorized", resp["error"])
+		})
+	}
+
+	// С верным токеном POST и DELETE проходят.
+	w = serveWithAuth(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"spam"}`, "Bearer s3cret")
+	require.Equal(t, http.StatusCreated, w.Code)
+
+	w = serve(r, http.MethodDelete, "/api/v1/stoplist/", `{"word":"spam"}`)
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+
+	w = serveWithAuth(r, http.MethodDelete, "/api/v1/stoplist/", `{"word":"spam"}`, "Bearer s3cret")
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestStopList_BodyTooLargeRejected(t *testing.T) {
+	r, _ := newTestRouter()
+
+	body := `{"word":"` + strings.Repeat("a", 10_000) + `"}`
+	w := serve(r, http.MethodPost, "/api/v1/stoplist/", body)
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+}
+
+func TestStopList_ValidationErrorsAreJSON(t *testing.T) {
+	r, _ := newTestRouter()
+
+	w := serve(r, http.MethodPost, "/api/v1/stoplist/", `{not json}`)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+
+	var resp map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "Некорректный JSON", resp["error"])
 }
