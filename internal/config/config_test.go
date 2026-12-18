@@ -27,6 +27,10 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.Empty(t, cfg.Storage.StopListFile)
 	assert.Equal(t, 256, cfg.Storage.MaxQueryLength)
 	assert.Equal(t, 100000, cfg.Storage.MaxUniqueQueries)
+	assert.Equal(t, 1, cfg.Storage.Shards)
+	assert.Empty(t, cfg.Storage.RedisURL)
+	assert.Equal(t, "trending-topk", cfg.Storage.RedisKeyPrefix)
+	assert.Equal(t, time.Second, cfg.Storage.RedisStopListSyncInterval)
 	assert.Equal(t, 100000, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 3, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 2*time.Second, cfg.Storage.AntiBot.RefillInterval)
@@ -53,6 +57,10 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	t.Setenv("STORAGE_STOPLIST_FILE", "/tmp/stoplist.json")
 	t.Setenv("STORAGE_MAX_QUERY_LENGTH", "128")
 	t.Setenv("STORAGE_MAX_UNIQUE_QUERIES", "5000")
+	t.Setenv("STORAGE_SHARDS", "8")
+	t.Setenv("REDIS_URL", "rediss://redis.internal:6380/1")
+	t.Setenv("REDIS_KEY_PREFIX", "custom-prefix")
+	t.Setenv("REDIS_STOPLIST_SYNC_INTERVAL", "250ms")
 	t.Setenv("ANTIBOT_CACHE_SIZE", "500")
 	t.Setenv("ANTIBOT_MAX_TOKENS", "7")
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "1500ms")
@@ -79,6 +87,10 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	assert.Equal(t, "/tmp/stoplist.json", cfg.Storage.StopListFile)
 	assert.Equal(t, 128, cfg.Storage.MaxQueryLength)
 	assert.Equal(t, 5000, cfg.Storage.MaxUniqueQueries)
+	assert.Equal(t, 8, cfg.Storage.Shards)
+	assert.Equal(t, "rediss://redis.internal:6380/1", cfg.Storage.RedisURL)
+	assert.Equal(t, "custom-prefix", cfg.Storage.RedisKeyPrefix)
+	assert.Equal(t, 250*time.Millisecond, cfg.Storage.RedisStopListSyncInterval)
 	assert.Equal(t, 500, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 7, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 1500*time.Millisecond, cfg.Storage.AntiBot.RefillInterval)
@@ -99,6 +111,9 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	t.Setenv("STORAGE_CACHE_TTL", "not-a-duration")
 	t.Setenv("STORAGE_MAX_QUERY_LENGTH", "0")
 	t.Setenv("STORAGE_MAX_UNIQUE_QUERIES", "-1")
+	t.Setenv("STORAGE_SHARDS", "0")
+	t.Setenv("REDIS_KEY_PREFIX", "   ")
+	t.Setenv("REDIS_STOPLIST_SYNC_INTERVAL", "not-a-duration")
 	t.Setenv("ANTIBOT_CACHE_SIZE", "-5")
 	t.Setenv("ANTIBOT_MAX_TOKENS", "abc")
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "0s")
@@ -116,6 +131,9 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	assert.Equal(t, 500*time.Millisecond, cfg.Storage.CacheTTL)
 	assert.Equal(t, 256, cfg.Storage.MaxQueryLength)
 	assert.Equal(t, 100000, cfg.Storage.MaxUniqueQueries)
+	assert.Equal(t, 1, cfg.Storage.Shards)
+	assert.Equal(t, "trending-topk", cfg.Storage.RedisKeyPrefix)
+	assert.Equal(t, time.Second, cfg.Storage.RedisStopListSyncInterval)
 	assert.Equal(t, 100000, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 3, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 2*time.Second, cfg.Storage.AntiBot.RefillInterval)
@@ -163,12 +181,15 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 				DedupCacheSize: 1000,
 			},
 			Storage: StorageConfig{
-				WindowSize:       5 * time.Minute,
-				BucketSize:       time.Second,
-				CacheTTL:         500 * time.Millisecond,
-				MaxQueryLength:   256,
-				MaxUniqueQueries: 100000,
-				AntiBot:          AntiBotConfig{CacheSize: 100, MaxTokens: 3, RefillInterval: time.Second, TTL: time.Minute},
+				WindowSize:                5 * time.Minute,
+				BucketSize:                time.Second,
+				CacheTTL:                  500 * time.Millisecond,
+				MaxQueryLength:            256,
+				MaxUniqueQueries:          100000,
+				Shards:                    1,
+				RedisKeyPrefix:            "trending-topk",
+				RedisStopListSyncInterval: time.Second,
+				AntiBot:                   AntiBotConfig{CacheSize: 100, MaxTokens: 3, RefillInterval: time.Second, TTL: time.Minute},
 			},
 			Observability: ObservabilityConfig{
 				ServiceName:        "trending-topk",
@@ -199,6 +220,28 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 		{"zero cache ttl", func(c *Config) { c.Storage.CacheTTL = 0 }},
 		{"zero max query length", func(c *Config) { c.Storage.MaxQueryLength = 0 }},
 		{"zero max unique queries", func(c *Config) { c.Storage.MaxUniqueQueries = 0 }},
+		{"zero shards", func(c *Config) { c.Storage.Shards = 0 }},
+		{"too many shards", func(c *Config) { c.Storage.Shards = 65 }},
+		{"invalid redis scheme", func(c *Config) {
+			c.Storage.RedisURL = "http://redis:6379/0"
+			c.Storage.RedisKeyPrefix = "trending-topk"
+			c.Storage.RedisStopListSyncInterval = time.Second
+		}},
+		{"redis url without host", func(c *Config) {
+			c.Storage.RedisURL = "redis://"
+			c.Storage.RedisKeyPrefix = "trending-topk"
+			c.Storage.RedisStopListSyncInterval = time.Second
+		}},
+		{"redis empty key prefix", func(c *Config) {
+			c.Storage.RedisURL = "redis://redis:6379/0"
+			c.Storage.RedisKeyPrefix = " "
+			c.Storage.RedisStopListSyncInterval = time.Second
+		}},
+		{"redis zero stoplist sync", func(c *Config) {
+			c.Storage.RedisURL = "redis://redis:6379/0"
+			c.Storage.RedisKeyPrefix = "trending-topk"
+			c.Storage.RedisStopListSyncInterval = 0
+		}},
 		{"zero anti-bot max tokens", func(c *Config) { c.Storage.AntiBot.MaxTokens = 0 }},
 		{"empty otel service name", func(c *Config) { c.Observability.ServiceName = " " }},
 		{"invalid otel endpoint scheme", func(c *Config) { c.Observability.TracingEndpoint = "grpc://collector:4317" }},

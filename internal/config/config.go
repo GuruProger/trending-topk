@@ -38,13 +38,17 @@ type KafkaConfig struct {
 }
 
 type StorageConfig struct {
-	WindowSize       time.Duration // Размер скользящего окна (5 минут)
-	BucketSize       time.Duration // Дискретизация окна для оптимизации памяти
-	CacheTTL         time.Duration // Время жизни кэша топа
-	StopListFile     string        // Путь к файлу стоп-листа; пусто — только in-memory
-	MaxQueryLength   int           // Максимальная длина query в байтах
-	MaxUniqueQueries int           // Максимум уникальных query в окне
-	AntiBot          AntiBotConfig
+	WindowSize                time.Duration // Размер скользящего окна (5 минут)
+	BucketSize                time.Duration // Дискретизация окна для оптимизации памяти
+	CacheTTL                  time.Duration // Время жизни кэша топа
+	StopListFile              string        // Путь к файлу стоп-листа; пусто — только in-memory
+	MaxQueryLength            int           // Максимальная длина query в байтах
+	MaxUniqueQueries          int           // Максимум уникальных query на шард
+	Shards                    int           // Количество in-process шардов по hash(query)
+	RedisURL                  string        // redis(s)://...; пусто — локальные стоп-лист и анти-бот
+	RedisKeyPrefix            string        // Префикс ключей Redis
+	RedisStopListSyncInterval time.Duration // Период обновления локального снапшота стоп-листа из Redis
+	AntiBot                   AntiBotConfig
 }
 
 type AntiBotConfig struct {
@@ -83,12 +87,16 @@ func Load() *Config {
 			DedupCacheSize: getEnvInt("CONSUMER_DEDUP_CACHE_SIZE", 100000),
 		},
 		Storage: StorageConfig{
-			WindowSize:       getEnvDuration("STORAGE_WINDOW_SIZE", 5*time.Minute),
-			BucketSize:       getEnvDuration("STORAGE_BUCKET_SIZE", time.Second),
-			CacheTTL:         getEnvDuration("STORAGE_CACHE_TTL", 500*time.Millisecond),
-			StopListFile:     getEnv("STORAGE_STOPLIST_FILE", ""),
-			MaxQueryLength:   getEnvInt("STORAGE_MAX_QUERY_LENGTH", 256),
-			MaxUniqueQueries: getEnvInt("STORAGE_MAX_UNIQUE_QUERIES", 100000),
+			WindowSize:                getEnvDuration("STORAGE_WINDOW_SIZE", 5*time.Minute),
+			BucketSize:                getEnvDuration("STORAGE_BUCKET_SIZE", time.Second),
+			CacheTTL:                  getEnvDuration("STORAGE_CACHE_TTL", 500*time.Millisecond),
+			StopListFile:              getEnv("STORAGE_STOPLIST_FILE", ""),
+			MaxQueryLength:            getEnvInt("STORAGE_MAX_QUERY_LENGTH", 256),
+			MaxUniqueQueries:          getEnvInt("STORAGE_MAX_UNIQUE_QUERIES", 100000),
+			Shards:                    getEnvInt("STORAGE_SHARDS", 1),
+			RedisURL:                  getEnv("REDIS_URL", ""),
+			RedisKeyPrefix:            getEnvNonEmpty("REDIS_KEY_PREFIX", "trending-topk"),
+			RedisStopListSyncInterval: getEnvDuration("REDIS_STOPLIST_SYNC_INTERVAL", time.Second),
 			AntiBot: AntiBotConfig{
 				CacheSize:      getEnvInt("ANTIBOT_CACHE_SIZE", 100000),
 				MaxTokens:      getEnvInt("ANTIBOT_MAX_TOKENS", 3),
@@ -154,6 +162,21 @@ func (c *Config) Validate() error {
 	}
 	if c.Storage.MaxUniqueQueries <= 0 {
 		return fmt.Errorf("storage max unique queries must be positive")
+	}
+	if c.Storage.Shards < 1 || c.Storage.Shards > 64 {
+		return fmt.Errorf("storage shards must be in 1..64, got %d", c.Storage.Shards)
+	}
+	if c.Storage.RedisURL != "" {
+		u, err := url.Parse(c.Storage.RedisURL)
+		if err != nil || (u.Scheme != "redis" && u.Scheme != "rediss") || u.Host == "" {
+			return fmt.Errorf("storage redis URL must be redis(s)://host[:port][/db], got %q", c.Storage.RedisURL)
+		}
+		if strings.TrimSpace(c.Storage.RedisKeyPrefix) == "" {
+			return fmt.Errorf("storage redis key prefix must not be empty")
+		}
+		if c.Storage.RedisStopListSyncInterval <= 0 {
+			return fmt.Errorf("storage redis stoplist sync interval must be positive")
+		}
 	}
 	if c.Storage.AntiBot.CacheSize <= 0 || c.Storage.AntiBot.MaxTokens <= 0 || c.Storage.AntiBot.RefillInterval <= 0 || c.Storage.AntiBot.TTL <= 0 {
 		return fmt.Errorf("anti-bot parameters must be positive")

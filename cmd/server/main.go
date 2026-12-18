@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/GuruProger/trending-topk/internal/api"
@@ -32,6 +33,7 @@ const (
 	consumerShutdownTimeout = 5 * time.Second
 	consumerStopTimeout     = 2 * time.Second
 	tracingShutdownTimeout  = 5 * time.Second
+	redisPingTimeout        = 3 * time.Second
 )
 
 // consumerRunner абстрагирует Kafka consumer для тестирования жизненного цикла сервера.
@@ -44,6 +46,7 @@ type consumerRunner interface {
 type appDeps struct {
 	logger       *slog.Logger
 	listen       func(network, address string) (net.Listener, error)
+	newStorage   func(cfg *config.Config, logger *slog.Logger) (storage.TrendingStorage, func(), error)
 	newConsumer  func(cfg *config.Config, store storage.TrendingStorage) consumerRunner
 	setupTracing func(ctx context.Context, cfg observability.TracingConfig) (func(context.Context) error, error)
 }
@@ -65,8 +68,9 @@ func main() {
 
 func defaultDeps(logger *slog.Logger) appDeps {
 	return appDeps{
-		logger: logger,
-		listen: net.Listen,
+		logger:     logger,
+		listen:     net.Listen,
+		newStorage: buildStorage,
 		newConsumer: func(cfg *config.Config, store storage.TrendingStorage) consumerRunner {
 			return consumer.NewKafkaConsumer(
 				cfg.Kafka.Brokers,
@@ -81,6 +85,60 @@ func defaultDeps(logger *slog.Logger) appDeps {
 	}
 }
 
+// buildStorage создает локальное (in-process) или Redis-разделяемое хранилище.
+// В локальном режиме стоп-лист и анти-бот общие для всех in-process шардов.
+// В Redis-режиме проверяется доступность Redis (fail fast при старте) и
+// возвращается cleanup для закрытия клиента при graceful shutdown.
+func buildStorage(cfg *config.Config, logger *slog.Logger) (storage.TrendingStorage, func(), error) {
+	opts := storage.Options{
+		CacheTTL:         cfg.Storage.CacheTTL,
+		StopListFile:     cfg.Storage.StopListFile,
+		MaxQueryLength:   cfg.Storage.MaxQueryLength,
+		MaxUniqueQueries: cfg.Storage.MaxUniqueQueries,
+		Shards:           cfg.Storage.Shards,
+		AntiBot: storage.AntiBotConfig{
+			CacheSize:      cfg.Storage.AntiBot.CacheSize,
+			MaxTokens:      cfg.Storage.AntiBot.MaxTokens,
+			RefillInterval: cfg.Storage.AntiBot.RefillInterval,
+			TTL:            cfg.Storage.AntiBot.TTL,
+		},
+	}
+
+	if cfg.Storage.RedisURL == "" {
+		return storage.NewStorage(cfg.Storage.WindowSize, cfg.Storage.BucketSize, opts), func() {}, nil
+	}
+
+	redisOpts, err := redis.ParseURL(cfg.Storage.RedisURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("разбор REDIS_URL: %w", err)
+	}
+	client := redis.NewClient(redisOpts)
+
+	pingCtx, cancel := context.WithTimeout(context.Background(), redisPingTimeout)
+	defer cancel()
+	if err := client.Ping(pingCtx).Err(); err != nil {
+		_ = client.Close()
+		return nil, nil, fmt.Errorf("подключение к Redis: %w", err)
+	}
+
+	stopList := storage.NewRedisStopList(client, cfg.Storage.RedisKeyPrefix, cfg.Storage.RedisStopListSyncInterval)
+	antiBot := storage.NewRedisAntiBot(client, cfg.Storage.RedisKeyPrefix, opts.AntiBot)
+	store := storage.NewStorageWithDependencies(cfg.Storage.WindowSize, cfg.Storage.BucketSize, opts, storage.Dependencies{
+		StopList: stopList,
+		AntiBot:  antiBot,
+	})
+
+	logger.Info("стоп-лист и анти-бот используют общий Redis",
+		"addr", redisOpts.Addr, "prefix", cfg.Storage.RedisKeyPrefix, "shards", cfg.Storage.Shards)
+
+	cleanup := func() {
+		if err := client.Close(); err != nil {
+			logger.Error("ошибка закрытия Redis-клиента", "error", err)
+		}
+	}
+	return store, cleanup, nil
+}
+
 func normalizeDeps(deps appDeps) appDeps {
 	defaults := defaultDeps(deps.logger)
 	if deps.logger == nil {
@@ -89,6 +147,9 @@ func normalizeDeps(deps appDeps) appDeps {
 	}
 	if deps.listen == nil {
 		deps.listen = defaults.listen
+	}
+	if deps.newStorage == nil {
+		deps.newStorage = defaults.newStorage
 	}
 	if deps.newConsumer == nil {
 		deps.newConsumer = defaults.newConsumer
@@ -131,19 +192,14 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 		}()
 	}
 
-	// Инициализация хранилища
-	store := storage.NewStorage(cfg.Storage.WindowSize, cfg.Storage.BucketSize, storage.Options{
-		CacheTTL:         cfg.Storage.CacheTTL,
-		StopListFile:     cfg.Storage.StopListFile,
-		MaxQueryLength:   cfg.Storage.MaxQueryLength,
-		MaxUniqueQueries: cfg.Storage.MaxUniqueQueries,
-		AntiBot: storage.AntiBotConfig{
-			CacheSize:      cfg.Storage.AntiBot.CacheSize,
-			MaxTokens:      cfg.Storage.AntiBot.MaxTokens,
-			RefillInterval: cfg.Storage.AntiBot.RefillInterval,
-			TTL:            cfg.Storage.AntiBot.TTL,
-		},
-	})
+	// Инициализация хранилища (локального или с разделяемым Redis-состоянием).
+	store, cleanupStorage, err := deps.newStorage(cfg, logger)
+	if err != nil {
+		return fmt.Errorf("инициализация хранилища: %w", err)
+	}
+	if cleanupStorage != nil {
+		defer cleanupStorage()
+	}
 
 	// Настройка HTTP роутера
 	r := chi.NewRouter()

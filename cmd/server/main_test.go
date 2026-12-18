@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/GuruProger/trending-topk/internal/config"
+	"github.com/GuruProger/trending-topk/internal/models"
 	"github.com/GuruProger/trending-topk/internal/observability"
 	"github.com/GuruProger/trending-topk/internal/storage"
 )
@@ -79,12 +81,15 @@ func testConfig(t *testing.T) *config.Config {
 			DedupCacheSize: 1000,
 		},
 		Storage: config.StorageConfig{
-			WindowSize:       5 * time.Minute,
-			BucketSize:       time.Second,
-			CacheTTL:         500 * time.Millisecond,
-			StopListFile:     filepath.Join(t.TempDir(), "stoplist.json"),
-			MaxQueryLength:   256,
-			MaxUniqueQueries: 100000,
+			WindowSize:                5 * time.Minute,
+			BucketSize:                time.Second,
+			CacheTTL:                  500 * time.Millisecond,
+			StopListFile:              filepath.Join(t.TempDir(), "stoplist.json"),
+			MaxQueryLength:            256,
+			MaxUniqueQueries:          100000,
+			Shards:                    1,
+			RedisKeyPrefix:            "trending-topk",
+			RedisStopListSyncInterval: time.Second,
 			AntiBot: config.AntiBotConfig{
 				CacheSize:      1000,
 				MaxTokens:      3,
@@ -341,11 +346,22 @@ func TestRun_FullWiring(t *testing.T) {
 
 	fc := newFakeConsumer(nil)
 	var (
-		gotTracingCfg  observability.TracingConfig
-		shutdownCalled atomic.Bool
+		gotTracingCfg     observability.TracingConfig
+		shutdownCalled    atomic.Bool
+		storageCleanupRan atomic.Bool
 	)
 	addr, cancel, errCh := startRunWithListener(t, cfg, appDeps{
-		logger:      discardLogger(),
+		logger: discardLogger(),
+		newStorage: func(cfg *config.Config, logger *slog.Logger) (storage.TrendingStorage, func(), error) {
+			store, cleanup, err := buildStorage(cfg, logger)
+			if err != nil {
+				return nil, nil, err
+			}
+			return store, func() {
+				storageCleanupRan.Store(true)
+				cleanup()
+			}, nil
+		},
 		newConsumer: func(*config.Config, storage.TrendingStorage) consumerRunner { return fc },
 		setupTracing: func(_ context.Context, tracingCfg observability.TracingConfig) (func(context.Context) error, error) {
 			gotTracingCfg = tracingCfg
@@ -389,9 +405,103 @@ func TestRun_FullWiring(t *testing.T) {
 	require.NoError(t, waitRunResult(t, errCh))
 	assert.Equal(t, int32(1), fc.stopCalls.Load())
 	assert.True(t, shutdownCalled.Load())
+	assert.True(t, storageCleanupRan.Load())
 	assert.Equal(t, observability.TracingConfig{
 		ServiceName: "trending-test",
 		Endpoint:    "http://collector.example:4318",
 		SampleRatio: 0.25,
 	}, gotTracingCfg)
+}
+
+func TestBuildStorage_LocalSharded(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Storage.Shards = 4
+
+	store, cleanup, err := buildStorage(cfg, discardLogger())
+	require.NoError(t, err)
+	require.NotNil(t, store)
+	require.NotNil(t, cleanup)
+	t.Cleanup(cleanup)
+
+	require.NoError(t, store.GetStopList().Add("spam"))
+	now := time.Now().UnixMilli()
+	for i, q := range []string{"iphone", "samsung", "pixel", "macbook"} {
+		store.Add(models.SearchEvent{Query: q, Timestamp: now, UserID: "", EventID: "e" + string(rune('a'+i))})
+	}
+
+	top := store.GetTop(10)
+	require.Len(t, top, 4)
+	assert.Len(t, store.GetTopEntries(10), 4)
+	assert.True(t, store.GetStopList().IsBlocked("spam"))
+}
+
+func TestBuildStorage_Redis(t *testing.T) {
+	mr := miniredis.RunT(t)
+	cfg := testConfig(t)
+	cfg.Storage.RedisURL = "redis://" + mr.Addr() + "/0"
+	cfg.Storage.RedisKeyPrefix = "it-prefix"
+	cfg.Storage.Shards = 4
+	cfg.Storage.WindowSize = time.Minute
+	cfg.Storage.BucketSize = time.Second
+
+	store, cleanup, err := buildStorage(cfg, discardLogger())
+	require.NoError(t, err)
+	require.NotNil(t, store)
+	t.Cleanup(cleanup)
+
+	require.NoError(t, store.GetStopList().Add("casino"))
+	assert.True(t, mr.Exists("it-prefix:stoplist:words"))
+	assert.True(t, store.GetStopList().IsBlocked("casino"))
+
+	store.Add(models.SearchEvent{
+		Query:     "iphone",
+		Timestamp: time.Now().UnixMilli(),
+		UserID:    "user-redis",
+	})
+	assert.True(t, mr.Exists("it-prefix:stoplist:words"))
+	var antiBotKeys int
+	for _, key := range mr.Keys() {
+		if strings.HasPrefix(key, "it-prefix:antibot:") {
+			antiBotKeys++
+		}
+	}
+	assert.Equal(t, 1, antiBotKeys, "анти-бот в Redis-режиме пишет ключ по паре user_id+query")
+	assert.Equal(t, []string{"iphone"}, store.GetTop(10))
+}
+
+func TestBuildStorage_RedisPingFailure(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	mr.Close()
+
+	cfg := testConfig(t)
+	cfg.Storage.RedisURL = "redis://" + addr + "/0"
+
+	store, cleanup, err := buildStorage(cfg, discardLogger())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Redis")
+	assert.Nil(t, store)
+	assert.Nil(t, cleanup)
+}
+
+func TestRun_StorageInitError(t *testing.T) {
+	cfg := testConfig(t)
+	sentinel := errors.New("redis unavailable")
+	var listenCalled atomic.Bool
+
+	err := run(context.Background(), cfg, appDeps{
+		logger: discardLogger(),
+		newStorage: func(*config.Config, *slog.Logger) (storage.TrendingStorage, func(), error) {
+			return nil, nil, sentinel
+		},
+		listen: func(string, string) (net.Listener, error) {
+			listenCalled.Store(true)
+			return nil, errors.New("unexpected")
+		},
+	})
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sentinel)
+	assert.Contains(t, err.Error(), "инициализация хранилища")
+	assert.False(t, listenCalled.Load())
 }
