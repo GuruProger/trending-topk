@@ -8,7 +8,7 @@ LOADTEST_CONCURRENCY ?= 50
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build run producer test test-race bench lint fmt fmt-check ci docker-up docker-down demo loadtest test-integration smoke clean
+.PHONY: help build run producer test test-race bench test-fuzz lint fmt fmt-check ci docker-up docker-down demo loadtest test-integration smoke clean
 
 help: ## Показать доступные команды
 	@awk 'BEGIN {FS = ":.*## "}; /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -33,6 +33,11 @@ test-race: ## Запустить тесты с race detector и покрытие
 
 bench: ## Запустить бенчмарки storage и consumer
 	$(GO) test -run='^$$' -bench=. -benchmem ./internal/storage/... ./internal/consumer/...
+
+test-fuzz: ## Короткий fuzz-прогон инвариантов окна и consumer
+	$(GO) test ./internal/storage -run='^$$' -fuzz=FuzzRingBufferInvariants -fuzztime=5s
+	$(GO) test ./internal/consumer -run='^$$' -fuzz=FuzzHandleMessageRaw -fuzztime=5s
+	$(GO) test ./internal/consumer -run='^$$' -fuzz=FuzzHandleMessageNormalized -fuzztime=5s
 
 fmt: ## Форматировать Go-код
 	$(GO) fmt ./...
