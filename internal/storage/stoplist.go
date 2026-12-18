@@ -67,34 +67,37 @@ func NewStopListWithFile(path string) *StopList {
 	return s
 }
 
-// Add добавляет слово в стоп-лист
-func (s *StopList) Add(word string) {
+// Add добавляет слово в стоп-лист.
+// Изменение применяется в памяти всегда; ошибка возвращается, если не удалось
+// сохранить файл (для локального режима это индикатор сбоя персистентности).
+func (s *StopList) Add(word string) error {
 	s.mu.Lock()
 	if s.words[word] {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	s.words[word] = true
 	// Обновляем метрику после изменения размера
 	metrics.StopListSize.Set(float64(len(s.words)))
 	s.mu.Unlock()
 
-	s.persist()
+	return s.persist()
 }
 
-// Remove удаляет слово из стоп-листа
-func (s *StopList) Remove(word string) {
+// Remove удаляет слово из стоп-листа.
+// Ошибка возвращается, если не удалось сохранить файл.
+func (s *StopList) Remove(word string) error {
 	s.mu.Lock()
 	if !s.words[word] {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	delete(s.words, word)
 	// Обновляем метрику после изменения размера
 	metrics.StopListSize.Set(float64(len(s.words)))
 	s.mu.Unlock()
 
-	s.persist()
+	return s.persist()
 }
 
 // IsBlocked проверяет, находится ли слово в стоп-листе
@@ -125,9 +128,9 @@ func (s *StopList) sortedWordsLocked() []string {
 // persist атомарно сохраняет текущее состояние в файл.
 // persistMu гарантирует, что параллельные изменения не перезапишут файл
 // более старым снимком; сам снимок делается под коротким RLock.
-func (s *StopList) persist() {
+func (s *StopList) persist() error {
 	if s.filePath == "" {
-		return
+		return nil
 	}
 
 	s.persistMu.Lock()
@@ -140,20 +143,20 @@ func (s *StopList) persist() {
 	data, err := json.MarshalIndent(words, "", "  ")
 	if err != nil {
 		slog.Error("не удалось сериализовать стоп-лист", "error", err)
-		return
+		return err
 	}
 	data = append(data, '\n')
 
 	dir := filepath.Dir(s.filePath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		slog.Error("не удалось создать каталог стоп-листа", "dir", dir, "error", err)
-		return
+		return err
 	}
 
 	tmp, err := os.CreateTemp(dir, ".stoplist-*.tmp")
 	if err != nil {
 		slog.Error("не удалось создать временный файл стоп-листа", "dir", dir, "error", err)
-		return
+		return err
 	}
 	tmpName := tmp.Name()
 	cleanup := func() {
@@ -164,20 +167,22 @@ func (s *StopList) persist() {
 	if _, err := tmp.Write(data); err != nil {
 		slog.Error("не удалось записать стоп-лист", "path", s.filePath, "error", err)
 		cleanup()
-		return
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
 		slog.Error("не удалось синхронизировать стоп-лист", "path", s.filePath, "error", err)
 		cleanup()
-		return
+		return err
 	}
 	if err := tmp.Close(); err != nil {
 		slog.Error("не удалось закрыть временный файл стоп-листа", "path", tmpName, "error", err)
 		_ = os.Remove(tmpName)
-		return
+		return err
 	}
 	if err := os.Rename(tmpName, s.filePath); err != nil {
 		slog.Error("не удалось заменить файл стоп-листа", "path", s.filePath, "error", err)
 		_ = os.Remove(tmpName)
+		return err
 	}
+	return nil
 }

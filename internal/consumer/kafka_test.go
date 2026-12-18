@@ -174,7 +174,9 @@ func (r *recordingStorage) Add(event models.SearchEvent) {
 
 func (r *recordingStorage) GetTop(int) []string { return nil }
 
-func (r *recordingStorage) GetStopList() *storage.StopList { return r.stopList }
+func (r *recordingStorage) GetTopEntries(int) []storage.QueryCount { return nil }
+
+func (r *recordingStorage) GetStopList() storage.StopListStore { return r.stopList }
 
 func (r *recordingStorage) snapshot() []models.SearchEvent {
 	r.mu.Lock()

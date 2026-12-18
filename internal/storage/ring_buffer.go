@@ -3,6 +3,7 @@ package storage
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GuruProger/trending-topk/internal/metrics"
@@ -33,7 +34,7 @@ type RingBufferStorage struct {
 
 	currentBucket int64
 
-	cachedTop       []cachedEntry
+	cachedTop       []QueryCount
 	cacheValidUntil time.Time
 	cacheTTL        time.Duration
 
@@ -41,16 +42,19 @@ type RingBufferStorage struct {
 	// Пока он не nil, остальные читатели ждут вместо повторной пересборки (single-flight).
 	rebuildDone chan struct{}
 
-	// Стоп-лист для фильтрации нежелательных запросов
-	stopList *StopList
+	// Стоп-лист для фильтрации нежелательных запросов.
+	// Может быть локальным или разделяемым между шардами/репликами.
+	stopList StopListStore
 
-	// Анти-бот для защиты от накруток
-	antiBot *AntiBot
-}
+	// Анти-бот для защиты от накруток.
+	antiBot AntiBotLimiter
 
-type cachedEntry struct {
-	Query string
-	Count int
+	// Атомарные счётчики для дешёвой агрегации метрик между шардами.
+	uniqueQueries    atomic.Int64
+	totalEventsCount atomic.Int64
+
+	// emitGauges выключен у шардов: агрегированные gauge'и обновляет ShardedStorage.
+	emitGauges bool
 }
 
 func NewRingBufferStorage(windowSize, bucketSize time.Duration) *RingBufferStorage {
@@ -61,6 +65,12 @@ func NewRingBufferStorage(windowSize, bucketSize time.Duration) *RingBufferStora
 // Нулевые/отрицательные значения заменяются значениями по умолчанию;
 // bucketSize не кратный секунде сбрасывается к 1s.
 func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts Options) *RingBufferStorage {
+	return newRingBufferStorage(windowSize, bucketSize, opts, Dependencies{}, true)
+}
+
+// newRingBufferStorage создает кольцо с заданными зависимостями.
+// emitGauges=false используется шардами: глобальные gauge'и обновляет ShardedStorage.
+func newRingBufferStorage(windowSize, bucketSize time.Duration, opts Options, deps Dependencies, emitGauges bool) *RingBufferStorage {
 	if bucketSize < time.Second || bucketSize%time.Second != 0 {
 		bucketSize = time.Second
 	}
@@ -89,9 +99,20 @@ func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts 
 		}
 	}
 
-	metrics.StorageBucketCount.Set(float64(bucketCount))
-	metrics.StorageMaxUniqueQueries.Set(float64(opts.MaxUniqueQueries))
-	metrics.StorageWindowSeconds.Set(float64(bucketCount) * float64(bucketSeconds))
+	stopList := deps.StopList
+	if stopList == nil {
+		stopList = NewStopListWithFile(opts.StopListFile)
+	}
+	antiBot := deps.AntiBot
+	if antiBot == nil {
+		antiBot = NewAntiBotWithConfig(opts.AntiBot)
+	}
+
+	if emitGauges {
+		metrics.StorageBucketCount.Set(float64(bucketCount))
+		metrics.StorageMaxUniqueQueries.Set(float64(opts.MaxUniqueQueries))
+		metrics.StorageWindowSeconds.Set(float64(bucketCount) * float64(bucketSeconds))
+	}
 
 	return &RingBufferStorage{
 		buckets:          buckets,
@@ -102,8 +123,9 @@ func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts 
 		maxQueryLength:   opts.MaxQueryLength,
 		maxUniqueQueries: opts.MaxUniqueQueries,
 
-		stopList: NewStopListWithFile(opts.StopListFile),
-		antiBot:  NewAntiBotWithConfig(opts.AntiBot),
+		stopList:   stopList,
+		antiBot:    antiBot,
+		emitGauges: emitGauges,
 	}
 }
 
@@ -168,9 +190,14 @@ func (s *RingBufferStorage) Add(event models.SearchEvent) {
 	metrics.EventsProcessedTotal.WithLabelValues("accepted").Inc()
 }
 
-// GetStopList возвращает ссылку на стоп-лист для управления из API
-func (s *RingBufferStorage) GetStopList() *StopList {
+// GetStopList возвращает стоп-лист для управления из API.
+func (s *RingBufferStorage) GetStopList() StopListStore {
 	return s.stopList
+}
+
+// stats возвращает текущие атомарные счётчики шарда для агрегации метрик.
+func (s *RingBufferStorage) stats() (unique, total int64) {
+	return s.uniqueQueries.Load(), s.totalEventsCount.Load()
 }
 
 // incrementBucket добавляет событие в бакет и обновляет глобальный агрегатор.
@@ -189,17 +216,22 @@ func (s *RingBufferStorage) incrementBucket(bucketNum int64, query string) {
 		bucket.Timestamp = bucketNum
 	}
 
-	isNewQuery := s.aggregated[query] == 0
-
 	bucket.Queries[query]++
 	s.aggregated[query]++
 	s.totalEvents++
 
-	// Обновляем метрики только при появлении нового query в системе
-	if isNewQuery {
+	s.syncCountersLocked()
+}
+
+// syncCountersLocked обновляет атомарные счётчики (для шардов) и, если включено,
+// глобальные gauge'и. Вызывается под write-lock.
+func (s *RingBufferStorage) syncCountersLocked() {
+	s.uniqueQueries.Store(int64(len(s.aggregated)))
+	s.totalEventsCount.Store(s.totalEvents)
+	if s.emitGauges {
 		metrics.UniqueQueriesCount.Set(float64(len(s.aggregated)))
+		metrics.TotalEventsCount.Set(float64(s.totalEvents))
 	}
-	metrics.TotalEventsCount.Set(float64(s.totalEvents))
 }
 
 func (s *RingBufferStorage) moveToNewBucket(newBucket int64) {
@@ -221,8 +253,7 @@ func (s *RingBufferStorage) resetWindow(newBucket int64) {
 	s.aggregated = make(map[string]int)
 	s.totalEvents = 0
 	s.currentBucket = newBucket
-	metrics.UniqueQueriesCount.Set(0)
-	metrics.TotalEventsCount.Set(0)
+	s.syncCountersLocked()
 }
 
 // clearBucket вычитает старые значения из глобального счетчика перед повторным использованием интервала
@@ -241,14 +272,23 @@ func (s *RingBufferStorage) clearBucket(bucket *Bucket) {
 		s.totalEvents -= int64(count)
 	}
 
-	// Обновляем метрики после очистки - показываем реальное состояние памяти
-	metrics.UniqueQueriesCount.Set(float64(len(s.aggregated)))
-	metrics.TotalEventsCount.Set(float64(s.totalEvents))
-
 	bucket.Timestamp = -1
+	// Обновляем счётчики после очистки - показываем реальное состояние памяти.
+	s.syncCountersLocked()
 }
 
 func (s *RingBufferStorage) GetTop(limit int) []string {
+	entries := s.GetTopEntries(limit)
+	result := make([]string, len(entries))
+	for i := range entries {
+		result[i] = entries[i].Query
+	}
+	return result
+}
+
+// GetTopEntries возвращает top-K вместе со счётчиками.
+// Кэш и single-flight пересборка общие с GetTop.
+func (s *RingBufferStorage) GetTopEntries(limit int) []QueryCount {
 	for {
 		// Быстрый путь: кэш валиден (в том числе если он пустой).
 		s.mu.RLock()
@@ -281,7 +321,7 @@ func (s *RingBufferStorage) GetTop(limit int) []string {
 	}
 }
 
-func (s *RingBufferStorage) copyTopLocked(limit int) []string {
+func (s *RingBufferStorage) copyTopLocked(limit int) []QueryCount {
 	n := limit
 	if n < 0 {
 		n = 0
@@ -289,10 +329,8 @@ func (s *RingBufferStorage) copyTopLocked(limit int) []string {
 	if n > len(s.cachedTop) {
 		n = len(s.cachedTop)
 	}
-	result := make([]string, n)
-	for i := 0; i < n; i++ {
-		result[i] = s.cachedTop[i].Query
-	}
+	result := make([]QueryCount, n)
+	copy(result, s.cachedTop[:n])
 	return result
 }
 
@@ -300,7 +338,7 @@ func (s *RingBufferStorage) copyTopLocked(limit int) []string {
 // Измеряем её длительность через гистограмму, чтобы вовремя заметить деградацию.
 // Вызывается только лидером (GetTop выставил s.rebuildDone); по завершении
 // закрывает done, отпуская ожидающих читателей.
-func (s *RingBufferStorage) rebuildCache(limit int, done chan struct{}) (result []string) {
+func (s *RingBufferStorage) rebuildCache(limit int, done chan struct{}) (result []QueryCount) {
 	start := time.Now()
 	defer func() {
 		metrics.CacheRebuildDuration.Observe(time.Since(start).Seconds())
@@ -341,9 +379,9 @@ func (s *RingBufferStorage) rebuildCache(limit int, done chan struct{}) (result 
 	}
 	s.mu.Unlock()
 
-	entries := make([]cachedEntry, 0, len(snapshot))
+	entries := make([]QueryCount, 0, len(snapshot))
 	for q, c := range snapshot {
-		entries = append(entries, cachedEntry{Query: q, Count: c})
+		entries = append(entries, QueryCount{Query: q, Count: c})
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Count != entries[j].Count {
@@ -364,9 +402,7 @@ func (s *RingBufferStorage) rebuildCache(limit int, done chan struct{}) (result 
 	if n > len(entries) {
 		n = len(entries)
 	}
-	result = make([]string, n)
-	for i := 0; i < n; i++ {
-		result[i] = entries[i].Query
-	}
+	result = make([]QueryCount, n)
+	copy(result, entries[:n])
 	return result
 }

@@ -31,7 +31,11 @@ func (h *Handler) addToStopList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.storage.GetStopList().Add(word)
+	if err := h.storage.GetStopList().Add(word); err != nil {
+		slog.Error("не удалось добавить слово в стоп-лист", "word", word, "error", err)
+		writeJSONError(w, r, http.StatusInternalServerError, "Не удалось обновить стоп-лист")
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -50,7 +54,11 @@ func (h *Handler) removeFromStopList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.storage.GetStopList().Remove(word)
+	if err := h.storage.GetStopList().Remove(word); err != nil {
+		slog.Error("не удалось удалить слово из стоп-листа", "word", word, "error", err)
+		writeJSONError(w, r, http.StatusInternalServerError, "Не удалось обновить стоп-лист")
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 

@@ -51,8 +51,8 @@ func NewAntiBot(cacheSize int, maxTokens int, refillInterval time.Duration) *Ant
 	})
 }
 
-// NewAntiBotWithConfig создает экземпляр анти-бота с полным набором параметров.
-func NewAntiBotWithConfig(cfg AntiBotConfig) *AntiBot {
+// normalizeAntiBotConfig заменяет нулевые/отрицательные параметры значениями по умолчанию.
+func normalizeAntiBotConfig(cfg AntiBotConfig) AntiBotConfig {
 	defaults := DefaultOptions().AntiBot
 	if cfg.CacheSize <= 0 {
 		cfg.CacheSize = defaults.CacheSize
@@ -66,6 +66,12 @@ func NewAntiBotWithConfig(cfg AntiBotConfig) *AntiBot {
 	if cfg.TTL <= 0 {
 		cfg.TTL = defaults.TTL
 	}
+	return cfg
+}
+
+// NewAntiBotWithConfig создает экземпляр анти-бота с полным набором параметров.
+func NewAntiBotWithConfig(cfg AntiBotConfig) *AntiBot {
+	cfg = normalizeAntiBotConfig(cfg)
 
 	// TTL соответствует размеру sliding window:
 	// если пользователь не делал запросов 5 минут, его данные удаляются.

@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -285,4 +286,42 @@ func TestStopList_ReadOnlyTokenFailsClosedForWrites(t *testing.T) {
 
 	w = serve(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"spam"}`)
 	require.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+type failingStopListStore struct {
+	storage.StopListStore
+	addErr    error
+	removeErr error
+}
+
+func (f *failingStopListStore) Add(string) error    { return f.addErr }
+func (f *failingStopListStore) Remove(string) error { return f.removeErr }
+
+type storageWithFailingStopList struct {
+	*storage.RingBufferStorage
+	stopList storage.StopListStore
+}
+
+func (s *storageWithFailingStopList) GetStopList() storage.StopListStore { return s.stopList }
+
+func TestStopList_StoreErrorsReturnJSON500(t *testing.T) {
+	sentinel := errors.New("shared store unavailable")
+	store := &storageWithFailingStopList{
+		RingBufferStorage: storage.NewRingBufferStorage(5*time.Minute, time.Second),
+		stopList: &failingStopListStore{
+			StopListStore: storage.NewStopList(),
+			addErr:        sentinel,
+			removeErr:     sentinel,
+		},
+	}
+	r := chi.NewRouter()
+	api.NewHandler(store).RegisterRoutes(r)
+
+	w := serve(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"spam"}`)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, w.Body.String(), "Не удалось обновить стоп-лист")
+
+	w = serve(r, http.MethodDelete, "/api/v1/stoplist/", `{"word":"spam"}`)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, w.Body.String(), "Не удалось обновить стоп-лист")
 }
