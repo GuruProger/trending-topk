@@ -24,6 +24,7 @@
 - [⚖️ Trade-offs и обоснование решений](#-trade-offs-и-обоснование-решений)
 - [⚡ Производительность](#-производительность)
 - [📊 Мониторинг](#-мониторинг)
+- [📈 Масштабирование](#-масштабирование)
 - [🧪 Тестирование](#-тестирование)
 - [🧭 Ограничения и развитие](#-ограничения-и-развитие)
 
@@ -84,23 +85,44 @@ docker compose down -v    # остановить и удалить volume'ы
 | Health     | http://localhost:8080/health | —                 |
 | Metrics    | http://localhost:8080/metrics| —                 |
 | Prometheus | http://localhost:9090        | —                 |
+| Алерты     | http://localhost:9090/alerts | —                 |
 | Grafana    | http://localhost:3000        | `admin` / `admin` |
+
+Стоп-лист в Docker сохраняется в volume `stoplist_data` (`/data/stoplist.json`) и переживает рестарт контейнера.
+Запись в стоп-лист (`POST`/`DELETE`) можно защитить токеном через `API_TOKEN`.
 
 ### Конфигурация (env)
 
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
-| `SERVER_PORT` | `8080` | Порт HTTP API |
+| `SERVER_PORT` | `8080` | Порт HTTP API (1..65535) |
+| `API_TOKEN` | пусто | Bearer-токен для `POST`/`DELETE` стоп-листа; пусто — без авторизации |
 | `KAFKA_BROKERS` | `localhost:9092` | Адреса брокеров Kafka |
 | `KAFKA_TOPIC` | `search_events` | Топик с событиями |
 | `KAFKA_GROUP_ID` | `trending_service` | Consumer group |
+| `CONSUMER_DEDUP_CACHE_SIZE` | `100000` | Размер LRU-кэша дедупликации по `event_id` |
+| `STORAGE_WINDOW_SIZE` | `5m` | Размер скользящего окна |
+| `STORAGE_BUCKET_SIZE` | `1s` | Бакет окна; кратен секунде и делит окно нацело |
 | `STORAGE_CACHE_TTL` | `500ms` | TTL кэша топа |
+| `STORAGE_STOPLIST_FILE` | пусто | JSON-файл стоп-листа; пусто — только память (в Docker `/data/stoplist.json`) |
 | `ANTIBOT_CACHE_SIZE` | `100000` | Размер LRU-кэша анти-бота |
 | `ANTIBOT_MAX_TOKENS` | `3` | Токенов на пару `(user_id, query)` |
 | `ANTIBOT_REFILL_INTERVAL` | `2s` | Интервал восстановления токена |
 | `ANTIBOT_TTL` | `5m` | TTL записи в LRU-кэше анти-бота |
 
-Некорректные значения игнорируются и заменяются значениями по умолчанию.
+Синтаксически битые значения (не число, не duration, `<= 0`) заменяются значениями по умолчанию. Семантически
+несовместимая конфигурация (порт вне `1..65535`, бакет меньше секунды или не кратен ей, окно меньше бакета или не
+делится на бакет нацело) останавливает старт сервиса с понятной ошибкой.
+
+Пример включения авторизации записи стоп-листа:
+
+```bash
+API_TOKEN=change-me docker compose up -d --build
+curl -X POST http://localhost:8080/api/v1/stoplist/ \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"word":"spam"}'
+```
 
 ### Локальная разработка
 
@@ -141,35 +163,41 @@ docker compose down -v && docker compose up -d --build   # чистый пере
 trending-topk/
 ├── cmd/
 │   ├── server/main.go              # Точка входа, graceful shutdown, /metrics
-│   └── producer/main.go            # Mock-продюсер для тестирования
+│   ├── producer/main.go            # Mock-продюсер для тестирования
+│   └── loadtest/                   # Нагрузочный генератор HTTP API + тесты
 ├── internal/
 │   ├── api/
-│   │   ├── handler.go              # Общая структура и регистрация роутов
+│   │   ├── handler.go              # Роуты и Bearer-авторизация записи
 │   │   ├── trending.go             # GET /api/v1/trending
-│   │   ├── stoplist.go             # CRUD /api/v1/stoplist/
+│   │   ├── stoplist.go             # CRUD /api/v1/stoplist/ (лимит тела 4KB)
 │   │   ├── metrics_middleware.go   # Prometheus middleware для HTTP
 │   │   └── *_test.go               # HTTP-тесты хендлеров
-│   ├── config/config.go            # Конфигурация
+│   ├── config/
+│   │   ├── config.go               # Env-конфигурация и валидация
+│   │   └── config_test.go
 │   ├── consumer/
-│   │   ├── kafka.go                # Kafka consumer с метриками
-│   │   └── kafka_test.go           # Тесты валидации и нормализации событий
+│   │   ├── kafka.go                # Consumer: валидация, дедупликация event_id
+│   │   └── kafka_test.go           # Тесты цикла, handleMessage и дедупликации
 │   ├── metrics/metrics.go          # Определения всех Prometheus-метрик
-│   ├── models/event.go             # Контракт SearchEvent
+│   ├── models/event.go             # Контракт SearchEvent (включая event_id)
 │   └── storage/
-│       ├── storage.go              # Интерфейс TrendingStorage
+│       ├── storage.go              # Интерфейс TrendingStorage и Options
 │       ├── ring_buffer.go          # Sliding window + global aggregator
-│       ├── stoplist.go             # Динамический стоп-лист
+│       ├── stoplist.go             # Стоп-лист + атомарная JSON-персистентность
 │       ├── antibot.go              # Token Bucket + LRU
 │       ├── *_test.go               # Unit-тесты
 │       └── *_bench_test.go         # Бенчмарки
 ├── monitoring/
-│   ├── prometheus.yml              # Конфиг Prometheus
+│   ├── prometheus.yml              # Конфиг Prometheus + rule_files
+│   ├── alerts.yml                  # 6 алертов (down, latency, 5xx, cache, lag, anti-bot)
 │   └── grafana/provisioning/       # Auto-provisioned datasources & dashboards
 ├── docs/screenshots/               # Скриншоты для README
-├── Dockerfile                      # Multi-stage сборка server + producer
+├── Dockerfile                      # Multi-stage сборка (образы закреплены по digest)
 ├── .dockerignore                   # Исключения для docker build context
 ├── docker-compose.yml              # Kafka KRaft + app + Prometheus + Grafana
-├── .github/workflows/ci.yml        # CI: build + vet + test -race
+├── .golangci.yml                   # Конфиг golangci-lint v2
+├── Makefile                        # build, test, lint, docker-up, demo, loadtest...
+├── .github/workflows/ci.yml        # CI: format + build + vet + lint + test -race
 ├── go.mod
 └── README.md
 ```
@@ -232,7 +260,8 @@ flowchart LR
 {
   "query": "iphone 17",
   "timestamp": 1716800000000,
-  "user_id": "usr_8a3f2b1c"
+  "user_id": "usr_8a3f2b1c",
+  "event_id": "evt_8a3f2b1c"
 }
 ```
 
@@ -243,6 +272,7 @@ flowchart LR
 | `query`     | `string`          | Основной объект агрегации — сам поисковый запрос                                                                                                                                                                                                    |
 | `timestamp` | `int64` (Unix ms) | Позволяет корректно строить скользящее окно и обрабатывать **out-of-order** события из Kafka (partition rebalance, задержки сети). Не полагаемся на `kafka.Message.Time`, т.к. он отражает момент записи в топик, а не момент действия пользователя |
 | `user_id`   | `string`          | Необходим для **анти-бота**: связка `(user_id, query)` позволяет отследить аномальную активность конкретного пользователя и отфильтровать накрутки. Без этого поля защититься от таргетированных атак невозможно. Пустой `user_id` допустим: такие события не лимитируются анти-ботом (стабильного идентификатора нет) |
+| `event_id`  | `string` (optional) | Ключ идемпотентности для at-least-once доставки Kafka. Consumer хранит последние `CONSUMER_DEDUP_CACHE_SIZE` значений в LRU и отбрасывает повторы со статусом `duplicate`. События без `event_id` обрабатываются как раньше |
 
 ### Почему **нет** `session_id` / `ip`?
 
@@ -295,12 +325,24 @@ curl "http://localhost:8080/api/v1/trending?limit=5"
 ```bash
 curl -i "http://localhost:8080/api/v1/trending?limit=abc"
 # HTTP/1.1 400 Bad Request
-# Invalid limit parameter
+# Content-Type: application/json
+#
+# {"error":"Invalid limit parameter"}
 ```
 
-### `GET /api/v1/stoplist/`
+Все ошибки API возвращаются в едином JSON-формате `{"error":"..."}`.
 
-Возвращает текущий стоп-лист.
+### `/api/v1/stoplist/` и `/api/v1/stoplist`
+
+CRUD стоп-листа. Оба варианта пути — со слешем на конце и без — работают одинаково.
+
+Если задан `API_TOKEN`, методы `POST` и `DELETE` требуют заголовок `Authorization: Bearer <token>`;
+`GET` остаётся публичным. При отсутствии или неверном токене возвращается `401` с JSON-ошибкой.
+Тело `POST`/`DELETE` ограничено 4096 байтами.
+
+#### `GET /api/v1/stoplist/`
+
+Возвращает текущий стоп-лист (слова отсортированы по алфавиту).
 
 **Пример запроса:**
 
@@ -320,11 +362,11 @@ curl http://localhost:8080/api/v1/stoplist/
 }
 ```
 
-### `POST /api/v1/stoplist/`
+#### `POST /api/v1/stoplist/`
 
 Добавляет слово в стоп-лист.
 
-**Пример запроса:**
+**Пример запроса (если `API_TOKEN` задан, добавьте заголовок Authorization):**
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/stoplist/ \
@@ -341,7 +383,7 @@ curl -X POST http://localhost:8080/api/v1/stoplist/ \
 }
 ```
 
-### `DELETE /api/v1/stoplist/`
+#### `DELETE /api/v1/stoplist/`
 
 Удаляет слово из стоп-листа.
 
@@ -370,8 +412,11 @@ curl -X DELETE http://localhost:8080/api/v1/stoplist/ \
 | `POST` | `201` | слово добавлено |
 | `DELETE` | `200` | слово удалено (идемпотентно) |
 | `POST` / `DELETE` | `400` | пустое слово или невалидный JSON |
+| `POST` / `DELETE` | `401` | `API_TOKEN` задан, а Bearer-токен отсутствует или неверен |
+| `POST` / `DELETE` | `413` | тело запроса больше 4096 байт |
 
-Слова тримятся по краям; повторные `POST`/`DELETE` не возвращают ошибку.
+Слова тримятся по краям; повторные `POST`/`DELETE` не возвращают ошибку. Если задан `STORAGE_STOPLIST_FILE`,
+изменения атомарно сохраняются на диск и загружаются при следующем старте.
 
 ### `GET /health`
 
@@ -401,8 +446,8 @@ curl http://localhost:8080/metrics | grep trending_
 
 ### 1. Стоп-лист (Stop-List)
 
-Реализован как `map[string]bool` с `sync.RWMutex`. Фильтрация происходит **до** захвата мьютекса хранилища — это снижает
-lock contention на горячем пути.
+Реализован как `map[string]bool` с `sync.RWMutex` и опциональной атомарной записью в JSON-файл. Фильтрация происходит
+**до** захвата мьютекса хранилища — это снижает lock contention на горячем пути.
 
 ```
 SearchEvent → IsBlocked(query)? 
@@ -415,6 +460,9 @@ SearchEvent → IsBlocked(query)?
 - Case-sensitive (как и поиск)
 - Точное совпадение (без regex/подстрок) — для производительности
 - Применяется ко всем входящим событиям, а не только к API
+- При `STORAGE_STOPLIST_FILE` список загружается при старте, а изменения пишутся атомарно (`temp + fsync + rename`)
+  без блокировки `IsBlocked` на время диска
+- Изменения через API защищены общим Bearer-токеном, если задан `API_TOKEN`
 
 ### 2. Анти-бот (Anti-Bot)
 
@@ -530,7 +578,7 @@ SearchEvent → IsBlocked(query)?
 ### Business-метрики
 
 - `trending_events_processed_total{status}` — статусы
-  обработки: `accepted`, `blocked_stoplist`, `blocked_antibot`, `outdated`, `invalid_query`, `invalid_json`
+  обработки: `accepted`, `duplicate`, `blocked_stoplist`, `blocked_antibot`, `outdated`, `invalid_query`, `invalid_json`
 - `trending_antibot_blocked_total` — счётчик отфильтрованных анти-ботом запросов
 
 ### Performance-метрики
@@ -577,39 +625,140 @@ Docker-compose автоматически поднимает Grafana с provisio
 
 Скриншот дашборда — в [начале README](#trending-topk).
 
+### Алерты Prometheus
+
+Правила лежат в `monitoring/alerts.yml` и подключаются через `rule_files` в `monitoring/prometheus.yml`
+(в Docker Compose файл монтируется в `/etc/prometheus/alerts.yml`). Список и статусы видны в Prometheus UI:
+http://localhost:9090/alerts.
+
+| Алерт | Условие | Severity |
+|-------|---------|----------|
+| `TrendingServiceDown` | `up{job="trending-service"} == 0` 1 минуту | critical |
+| `TrendingAPILatencyHigh` | p99 HTTP API > 50ms 5 минут | warning |
+| `TrendingAPIErrorRateHigh` | доля 5xx ответов API > 5% 5 минут | critical |
+| `TrendingCacheRebuildSlow` | p99 пересборки кэша > 100ms 5 минут | warning |
+| `TrendingKafkaLagHigh` | p95 lag событий Kafka > 10s 5 минут | warning |
+| `TrendingAntiBotBlockRatioHigh` | анти-бот блокирует > 50% событий 10 минут | warning |
+
+Alertmanager в MVP не поднимается — правила видны в Prometheus, но для уведомлений (Telegram/Slack/PagerDuty) нужно
+добавить Alertmanager и настроить маршруты. Валидация правил:
+
+```bash
+docker run --rm --entrypoint /bin/promtool \
+  -v "$PWD/monitoring/alerts.yml:/alerts.yml:ro" \
+  prom/prometheus:v3.13.2@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69 \
+  check rules /alerts.yml
+```
+
+---
+
+## 📈 Масштабирование
+
+Сервис — stateful in-memory агрегатор: состояние конкретного инстанса — это его скользящее окно. Поэтому простое
+увеличение числа реплик за одним сервисом без шардирования даст неполный топ (каждая реплика увидит только свою часть
+событий).
+
+### Что уже помогает
+
+- **Чтение** масштабируется по ядрам: `GetTop` идёт через `RWMutex` и TTL-кэш (single-flight пересборка), поэтому
+  тысячи одновременных запросов не пересчитывают сортировку.
+- **Запись** ограничена одним `sync.Mutex` на инстанс; по бенчмаркам это ~1.5M ops/s на 8 ядрах — с большим запасом для
+  одного Kafka consumer'а.
+- **Вертикальное масштабирование** — самый простой путь: больше CPU/RAM на инстанс, окно хранит только счётчики
+  (`map[string]int`), а не сами события.
+- **CPU/память** не растут от RPS: 300 бакетов фиксированного размера ограничивают память окна; LRU-кэши анти-бота и
+  дедупликации ограничены через env.
+
+### Горизонтальное шардирование по `query`
+
+Целевая схема для нескольких инстансов:
+
+1. Партиционировать `search_events` по ключу `hash(query)` (или явно по `query`), чтобы все события одного запроса
+   попадали в одну партицию и один инстанс.
+2. Каждый инстанс владеет своим диапазоном партиций и хранит полный счётчик для своих запросов.
+3. API-слой (или отдельный aggregator) опрашивает все шарды и делает k-way merge их локальных топов: глобальный top-K
+   лежит в объединении локальных top-K, так как каждый `query` живёт ровно на одном шарде.
+4. Стоп-лист нужно версионировать и доставлять на все шарды (БД/etcd + watch или периодический снапшот) — локальный
+   JSON-файл подходит только для одного инстанса.
+5. Анти-бот по паре `(user_id, query)` остаётся локальным для шарда запроса; для лимитов на пользователя по всем запросам
+   понадобится общий счётчик (например, Redis) или отдельная партиция по `user_id`.
+
+### Ограничения и эксплуатация
+
+- **Kafka consumer group**: несколько инстансов в одной группе поделят партиции, но без шардирования по `query` и
+  merge-слоя топ получится неполным. Для одного инстанса — одна группа, один consumer.
+- **Холодный старт**: после рестарта окно пустое до накопления событий; для production нужен прогрев из
+  аналитического хранилища или snapshot состояния.
+- **Graceful shutdown**: сервер перестаёт принимать HTTP-запросы и одновременно отменяет consumer, затем ждёт
+  завершения (с таймаутами 5s/10s) и закрывает reader.
+- **Persistent stoplist**: один локальный файл = один writer. Для нескольких реплик файл на общем volume не подходит
+  без координации — используйте внешнее хранилище с версионированием.
+- **Деплой**: liveness — `/health`; readiness стоит расширить проверкой готовности consumer'а; rolling update
+  пересоздаёт окно, поэтому для шардированного кластера нужен stateful ownership и warmup.
+
 ---
 
 ## 🧪 Тестирование
 
 ```bash
-# Все unit-тесты (storage, api, consumer)
-go test ./... -race -cover
+# Полная локальная проверка как в CI (fmt + lint + race-тесты + build)
+make ci
+
+# Только тесты с race detector и покрытием
+make test-race
 
 # Подробный вывод
 go test ./... -v
 
 # Бенчмарки ядра (storage)
+make bench
 go test -bench=. -benchmem ./internal/storage/... -v
 
 # Параллельные бенчмарки на разных CPU
 go test -bench=Parallel -benchmem -cpu=1,2,4,8 ./internal/storage/... -v
+
+# Линтер
+make lint
 ```
 
-**61 тест + 13 бенчмарков. Покрытие:**
+**84 теста (79 unit + 5 loadtest) + 13 бенчмарков. Покрытие:**
 
 | Пакет | Тесты | Покрытие |
 |-------|------:|---------:|
-| `internal/storage` | 42 | 95.2% |
-| `internal/api` | 10 | 71.4% |
-| `internal/consumer` | 6 | 32.4% |
-| `internal/config` | 3 | 94.4% |
+| `internal/storage` | 47 | 88.8% |
+| `internal/api` | 13 | 76.7% |
+| `internal/consumer` | 15 | 96.2% |
+| `internal/config` | 4 | 100.0% |
+| `cmd/loadtest` | 5 | ~70% |
 
-- `storage`: StopList, AntiBot (включая пустой `user_id` и конкурентное создание корзины) и RingBuffer (включая
-  границу окна, скачок timestamp, single-flight пересборку кэша и кэширование пустого результата)
-- `api`: trending (валидация `limit`, cap 100, сортировка), `/health`, stoplist CRUD (со слешем и без), сортировка слов
-- `consumer`: валидация и нормализация событий (пустой `query`, `timestamp ≤ 0`, клампинг будущего timestamp)
-- `config`: значения по умолчанию и переопределения через env
-- CI (GitHub Actions): build + vet + test -race на каждый push и pull request
+- `storage`: StopList (включая персистентность, конкурентную запись и битый файл), AntiBot (пустой `user_id`,
+  конкурентное создание корзины) и RingBuffer (граница окна, скачок timestamp, single-flight кэш, пустой результат,
+  кастомный размер бакета)
+- `api`: trending (валидация `limit`, cap 100, сортировка, JSON-ошибки), `/health`, stoplist CRUD (со слешем и без),
+  сортировка слов, Bearer-авторизация, лимит тела 4KB, `invalid_query`/JSON-ошибки
+- `consumer`: валидация и нормализация событий (пустой `query`, `timestamp ≤ 0`, клампинг будущего timestamp),
+  дедупликация `event_id` и вытеснение LRU, тестируемый цикл `Start` через fake reader
+- `config`: значения по умолчанию, env-переопределения, fallback битых значений и семантическая валидация
+- `loadtest`: валидация флагов, перцентили, успешный/ошибочный сценарии, ограничение RPS
+- CI (GitHub Actions): `gofmt`, `go build`, `go vet`, `golangci-lint` v2.16.0 и `go test -race -cover` на каждый push и PR
+
+### Нагрузочный тест
+
+В репозитории есть zero-dependency генератор `cmd/loadtest` (аналог минимального vegeta/k6) и Makefile-цель:
+
+```bash
+# против локального или Docker-стека
+make loadtest LOADTEST_DURATION=10s LOADTEST_CONCURRENCY=50
+
+# с ограничением RPS и своим URL
+go run ./cmd/loadtest \
+  -url "http://localhost:8080/api/v1/trending?limit=10" \
+  -duration 30s -concurrency 50 -rate 1000 -max-error-rate 0.01
+```
+
+Он печатает RPS, error rate, распределение статусов и p50/p95/p99/max латентности; при превышении
+`-max-error-rate` завершается с ненулевым кодом. Для полноценного soak/стресс-теста с Kafka-потоком и pprof
+генератор можно запускать против Docker-стека.
 
 ### E2E-проверка
 
@@ -618,10 +767,19 @@ docker compose up -d --build
 docker compose --profile demo run --rm producer
 curl -s "http://localhost:8080/api/v1/trending?limit=5"
 curl -s http://localhost:8080/metrics | grep trending_
+
+# Стоп-лист и его персистентность
+curl -s -X POST http://localhost:8080/api/v1/stoplist/ \
+  -H "Content-Type: application/json" -d '{"word":"spam"}'
+docker compose restart app
+curl -s http://localhost:8080/api/v1/stoplist/
+
+# Prometheus target и правила
+curl -s http://localhost:9090/api/v1/rules | head
 ```
 
-Ожидаемо: непустой топ, `accepted + blocked_antibot` равно числу отправленных событий, Prometheus target
-`app:8080` — `up`, дашборд Grafana заполнен.
+Ожидаемо: непустой топ, `accepted + blocked_antibot + ...` равно числу отправленных событий, Prometheus target
+`app:8080` — `up`, правила алертов загружены, дашборд Grafana заполнен, `spam` остаётся в стоп-листе после рестарта.
 
 ---
 
@@ -631,14 +789,15 @@ curl -s http://localhost:8080/metrics | grep trending_
 
 | Ограничение | Следствие | Что делать в production |
 |-------------|-----------|--------------------------|
-| Состояние только в памяти | инстанс нельзя масштабировать горизонтально без партиционирования | шардирование по `query` или внешнее хранилище (Redis, ClickHouse) |
-| Стоп-лист не персистится | после рестарта пуст | хранить в БД/конфиге + audit log |
-| Нет авторизации на stoplist API | любой может менять стоп-лист | mTLS/OAuth2, RBAC |
-| At-least-once Kafka | возможен двойной учёт при rebalance | дедупликация по `event_id` |
-| Размер окна и бакета (5m/1s) заданы в коде | окно не меняется через env | вынести `WINDOW_SIZE`/`BUCKET_SIZE` в конфиг при необходимости |
-| Нет нагрузочного теста | p99 < 5 ms не подтверждён под нагрузкой | k6/vegeta + pprof, SLO-алерты |
-| Один инстанс | нет HA | несколько реплик + leader election/шардирование |
+| Состояние только в памяти | инстанс нельзя масштабировать горизонтально без партиционирования | шардирование по `query` + merge топов (см. раздел «Масштабирование») |
+| Окно и бакет меняются только через env + рестарт | нельзя динамически изменить окно без потери состояния | перезапуск с новым конфигом или версионирование снапшотов |
+| Стоп-лист персистится в один локальный JSON-файл | нет истории изменений и согласованности между репликами | БД/etcd с версионированием, audit log и доставкой на все шарды |
+| Один общий Bearer-токен для записи стоп-листа | нет ролей, аудита и ротации ключей | OAuth2/mTLS + RBAC и аудит-лог |
+| Дедупликация `event_id` ограничена LRU в памяти | после рестарта или вытеснения из LRU повтор может пройти | идемпотентное хранилище / compacted topic / окно по времени |
+| Анти-бот локальный для инстанса | при шардировании кросс-запросные лимиты не общие | шардирование по `query` сохраняет лимит пары; для общих лимитов — Redis |
+| Нагрузочный тест покрывает HTTP API | нет длительного soak-теста с Kafka-потоком | k6 + pprof, длительный прогон с реальным потоком и SLO-бюджетами |
+| Алерты без Alertmanager | нет уведомлений, только UI Prometheus | Alertmanager + маршруты в Telegram/Slack/PagerDuty |
+| Один инстанс | нет HA и zero-downtime обновлений | несколько шардов, stateful ownership, warmup и PDB |
 
-**Куда развивать:** persistence истории, query velocity limit, Helm-чарт, OpenTelemetry-трейсинг, алерты на
-`trending_kafka_message_lag_seconds` и `trending_cache_rebuild_duration_seconds`.
-
+**Куда развивать:** шардированный кластер с merge-слоем, persistence истории/снапшотов, query velocity limit,
+Helm-чарт, OpenTelemetry-трейсинг, Alertmanager и интеграция с CI/CD для нагрузочных прогонов.
