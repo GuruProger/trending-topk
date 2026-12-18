@@ -1,0 +1,76 @@
+groups:
+  - name: trending-topk
+    rules:
+      - alert: TrendingServiceDown
+        expr: up{job="trending-service"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Trending TopK service недоступен"
+          description: "Prometheus не может скрейпить {{ $labels.instance }} более 1 минуты."
+
+      - alert: TrendingAPILatencyHigh
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(trending_api_request_duration_seconds_bucket[5m]))
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Высокая p99 латентность API"
+          description: "p99 HTTP API выше 50ms последние 5 минут (текущее значение: {{ $value | humanizeDuration }})."
+
+      - alert: TrendingAPIErrorRateHigh
+        expr: |
+          sum(rate(trending_api_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(trending_api_requests_total[5m])), 1e-9)
+          > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Доля 5xx ответов API выше 5%"
+          description: "Более 5% HTTP-запросов завершаются с 5xx последние 5 минут (текущее значение: {{ $value | humanizePercentage }})."
+
+      - alert: TrendingCacheRebuildSlow
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le) (rate(trending_cache_rebuild_duration_seconds_bucket[5m]))
+          ) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Медленная пересборка кэша топа"
+          description: "p99 пересборки кэша выше 100ms последние 5 минут (текущее значение: {{ $value | humanizeDuration }})."
+
+      - alert: TrendingKafkaLagHigh
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(trending_kafka_message_lag_seconds_bucket[5m]))
+          ) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer отстаёт от потока событий"
+          description: "p95 задержки обработки событий Kafka выше 10s последние 5 минут (текущее значение: {{ $value | humanizeDuration }})."
+
+      - alert: TrendingAntiBotBlockRatioHigh
+        expr: |
+          sum(rate(trending_events_processed_total{status="blocked_antibot"}[5m]))
+          /
+          clamp_min(sum(rate(trending_events_processed_total[5m])), 1e-9)
+          > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Анти-бот блокирует больше половины событий"
+          description: "Доля заблокированных анти-ботом событий выше 50% последние 10 минут (текущее значение: {{ $value | humanizePercentage }}). Возможна атака или слишком строгие лимиты."

@@ -1,6 +1,6 @@
 services:
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
     container_name: wb_kafka
     ports:
       - "9092:9092"
@@ -28,7 +28,7 @@ services:
   # он получает 0 партиций и не перебалансируется после его создания,
   # поэтому топик создаётся заранее отдельным one-shot контейнером.
   kafka-init:
-    image: apache/kafka:latest
+    image: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
     container_name: wb_kafka_init
     depends_on:
       kafka:
@@ -50,9 +50,13 @@ services:
       - "8080:8080"
     environment:
       SERVER_PORT: "8080"
+      API_TOKEN: ${API_TOKEN:-}
       KAFKA_BROKERS: kafka:29092
       KAFKA_TOPIC: search_events
       KAFKA_GROUP_ID: trending_service
+      STORAGE_STOPLIST_FILE: /data/stoplist.json
+    volumes:
+      - stoplist_data:/data
     depends_on:
       kafka:
         condition: service_healthy
@@ -79,12 +83,13 @@ services:
     restart: "no"
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.13.2@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69
     container_name: wb_prometheus
     ports:
       - "9090:9090"
     volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus_data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
@@ -103,7 +108,7 @@ services:
       retries: 3
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     container_name: wb_grafana
     ports:
       - "3000:3000"
@@ -121,3 +126,4 @@ services:
 volumes:
   prometheus_data:
   grafana_data:
+  stoplist_data:
