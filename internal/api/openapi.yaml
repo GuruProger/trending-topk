@@ -1,0 +1,474 @@
+openapi: 3.1.0
+info:
+  title: Trending TopK API
+  version: 1.0.0
+  description: |
+    API сервиса Trending TopK: топ поисковых запросов в скользящем окне, хранимый in-memory.
+
+    Все ответы содержат заголовок `X-Request-ID` — значение одноимённого заголовка запроса (если передан клиентом) или сгенерированный сервером идентификатор. Ошибки возвращаются в JSON-формате `{"error":"...","request_id":"..."}`.
+
+    Авторизация и окружение:
+    - `API_TOKEN` / `API_TOKEN_PREVIOUS` — write-токены: обязательны для POST/DELETE стоп-листа и для pprof, если заданы. `*_PREVIOUS` принимается наравне с текущим токеном и нужен для ротации без простоя.
+    - `API_READ_TOKEN` / `API_READ_TOKEN_PREVIOUS` — опциональные read-only токены для GET стоп-листа. Если задан хотя бы один, GET требует Bearer одного из read-токенов или write-токенов; иначе GET публичный.
+    - `CORS_ALLOWED_ORIGIN` — Origin для CORS; пустое значение отключает CORS.
+    - `ENABLE_PPROF=true` — включает `/debug/pprof/*`; при заданном `API_TOKEN` pprof защищён Bearer. В данную спецификацию pprof не входит.
+servers:
+  - url: http://localhost:8080
+    description: Локальный сервер.
+tags:
+  - name: Trending
+    description: Топ поисковых запросов.
+  - name: Stoplist
+    description: Управление стоп-листом.
+  - name: System
+    description: Служебные эндпоинты (health, metrics, спецификация).
+paths:
+  /api/v1/trending:
+    get:
+      tags:
+        - Trending
+      operationId: getTrending
+      summary: Топ поисковых запросов
+      description: |
+        Возвращает до `limit` самых частых запросов в скользящем окне, отсортированных по убыванию частоты. Значение по умолчанию — 10; нечисловое значение или значение меньше 1 возвращает 400; значения больше 100 обрезаются до 100.
+      security: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Максимальное число запросов. Нечисловое значение или значение меньше 1 возвращает 400; значения больше 100 обрезаются до 100.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 10
+          example: 10
+      responses:
+        '200':
+          description: Успешный ответ.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrendingResponse'
+              example:
+                queries:
+                  - iphone 17
+                  - samsung s26
+                count: 2
+        '400':
+          description: Некорректный параметр limit — не число или значение меньше 1.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Invalid limit parameter
+                request_id: '7f3c9a2b1d4e5f60'
+        '500':
+          description: Внутренняя ошибка сервера.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Internal Server Error
+                request_id: '7f3c9a2b1d4e5f60'
+  /api/v1/stoplist:
+    description: |
+      Управление стоп-листом. Путь доступен как `/api/v1/stoplist`, так и `/api/v1/stoplist/`.
+    get:
+      tags:
+        - Stoplist
+      operationId: getStopList
+      summary: Получить стоп-лист
+      description: |
+        Возвращает стоп-лист, отсортированный по алфавиту.
+
+        Если задан read-only токен (`API_READ_TOKEN` или `API_READ_TOKEN_PREVIOUS`), требуется Bearer одного из read-токенов или одного из write-токенов (`API_TOKEN` / `API_TOKEN_PREVIOUS`); иначе GET публичный.
+
+        Путь работает как `/api/v1/stoplist`, так и `/api/v1/stoplist/`.
+      security:
+        - {}
+        - readBearerAuth: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Стоп-лист, отсортированный по алфавиту.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopList'
+              example:
+                words:
+                  - casino
+                  - spam
+                count: 2
+        '401':
+          description: Требуется корректный Bearer-токен одного из read- или write-токенов.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Unauthorized
+                request_id: '7f3c9a2b1d4e5f60'
+        '500':
+          description: Внутренняя ошибка сервера.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Internal Server Error
+                request_id: '7f3c9a2b1d4e5f60'
+    post:
+      tags:
+        - Stoplist
+      operationId: addStopListWord
+      summary: Добавить слово в стоп-лист
+      description: |
+        Добавляет слово в стоп-лист. Пробелы по краям обрезаются; пустое слово после trim, некорректный JSON или тело больше 4096 байт возвращают ошибку.
+
+        Если задан write-токен (`API_TOKEN` или `API_TOKEN_PREVIOUS`), требуется Bearer одного из них; иначе авторизация не нужна.
+
+        Повторное добавление уже существующего слова не является ошибкой (идемпотентность).
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StopListWord'
+            example:
+              word: spam
+      responses:
+        '201':
+          description: Слово добавлено. Повторный POST идемпотентен.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopListMutationResponse'
+              example:
+                message: Слово добавлено в стоп-лист
+                word: spam
+        '400':
+          description: Некорректный JSON или пустое слово после trim.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Некорректный JSON
+                request_id: '7f3c9a2b1d4e5f60'
+        '401':
+          description: Требуется корректный Bearer-токен одного из write-токенов.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Unauthorized
+                request_id: '7f3c9a2b1d4e5f60'
+        '413':
+          description: Тело запроса больше 4096 байт
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Слишком большой запрос
+                request_id: '7f3c9a2b1d4e5f60'
+        '500':
+          description: Внутренняя ошибка сервера.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Internal Server Error
+                request_id: '7f3c9a2b1d4e5f60'
+    delete:
+      tags:
+        - Stoplist
+      operationId: removeStopListWord
+      summary: Удалить слово из стоп-листа
+      description: |
+        Удаляет слово из стоп-листа. Пробелы по краям обрезаются; пустое слово после trim, некорректный JSON или тело больше 4096 байт возвращают ошибку.
+
+        Если задан write-токен (`API_TOKEN` или `API_TOKEN_PREVIOUS`), требуется Bearer одного из них; иначе авторизация не нужна.
+
+        Повторное удаление отсутствующего слова не является ошибкой (идемпотентность).
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StopListWord'
+            example:
+              word: spam
+      responses:
+        '200':
+          description: Слово удалено. Повторный DELETE идемпотентен.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopListMutationResponse'
+              example:
+                message: Слово удалено из стоп-листа
+                word: spam
+        '400':
+          description: Некорректный JSON или пустое слово после trim.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Некорректный JSON
+                request_id: '7f3c9a2b1d4e5f60'
+        '401':
+          description: Требуется корректный Bearer-токен одного из write-токенов.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Unauthorized
+                request_id: '7f3c9a2b1d4e5f60'
+        '413':
+          description: Тело запроса больше 4096 байт
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Слишком большой запрос
+                request_id: '7f3c9a2b1d4e5f60'
+        '500':
+          description: Внутренняя ошибка сервера.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Internal Server Error
+                request_id: '7f3c9a2b1d4e5f60'
+  /health:
+    get:
+      tags:
+        - System
+      operationId: healthCheck
+      summary: Проверка живости
+      description: Возвращает `OK`, если сервис работает. Эндпоинт публичный.
+      security: []
+      responses:
+        '200':
+          description: Сервис жив.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: OK
+  /metrics:
+    get:
+      tags:
+        - System
+      operationId: getMetrics
+      summary: Метрики Prometheus
+      description: Отдаёт метрики в формате Prometheus exposition format. Эндпоинт публичный.
+      security: []
+      responses:
+        '200':
+          description: Метрики в формате Prometheus.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP trending_api_requests_total Total number of HTTP requests to API
+                # TYPE trending_api_requests_total counter
+                trending_api_requests_total{method="GET",path="/api/v1/trending",status="200"} 42
+  /openapi.yaml:
+    get:
+      tags:
+        - System
+      operationId: getOpenAPI
+      summary: Спецификация OpenAPI
+      description: Возвращает данную OpenAPI-спецификацию в формате YAML. Эндпоинт публичный.
+      security: []
+      responses:
+        '200':
+          description: Спецификация OpenAPI 3.1.0.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/yaml:
+              schema:
+                type: string
+                description: Спецификация OpenAPI в формате YAML.
+components:
+  headers:
+    RequestId:
+      description: Идентификатор запроса — значение заголовка `X-Request-ID` из запроса или сгенерированный сервером.
+      schema:
+        type: string
+      example: '7f3c9a2b1d4e5f60'
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Write/admin токен для изменения стоп-листа (POST/DELETE) и для pprof.
+        Значение задаётся в `API_TOKEN`; `API_TOKEN_PREVIOUS` принимается наравне с ним на время ротации.
+    readBearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Read-only токен для GET `/api/v1/stoplist`.
+        Значение задаётся в `API_READ_TOKEN`; `API_READ_TOKEN_PREVIOUS` принимается наравне с ним на время ротации. Write-токены также принимаются.
+  schemas:
+    TrendingResponse:
+      type: object
+      description: Топ поисковых запросов.
+      required:
+        - queries
+        - count
+      properties:
+        queries:
+          type: array
+          description: Запросы в порядке убывания частоты.
+          items:
+            type: string
+          examples:
+            - - iphone 17
+              - samsung s26
+        count:
+          type: integer
+          description: Количество элементов в `queries`.
+          examples:
+            - 2
+    StopList:
+      type: object
+      description: Стоп-лист.
+      required:
+        - words
+        - count
+      properties:
+        words:
+          type: array
+          description: Слова, отсортированные по алфавиту.
+          items:
+            type: string
+          examples:
+            - - casino
+              - spam
+        count:
+          type: integer
+          description: Количество слов в стоп-листе.
+          examples:
+            - 2
+    StopListWord:
+      type: object
+      description: Слово для добавления или удаления.
+      required:
+        - word
+      properties:
+        word:
+          type: string
+          description: Слово; пробелы по краям обрезаются. Пустое значение после trim отклоняется с 400.
+          examples:
+            - spam
+    Error:
+      type: object
+      description: Единый формат ошибки.
+      required:
+        - error
+        - request_id
+      properties:
+        error:
+          type: string
+          description: Текст ошибки.
+          examples:
+            - Invalid limit parameter
+        request_id:
+          type: string
+          description: Идентификатор запроса, совпадает с заголовком `X-Request-ID`.
+          examples:
+            - '7f3c9a2b1d4e5f60'
+    StopListMutationResponse:
+      type: object
+      description: Результат изменения стоп-листа.
+      required:
+        - message
+        - word
+      properties:
+        message:
+          type: string
+          description: Человекочитаемое сообщение.
+          examples:
+            - Слово добавлено в стоп-лист
+            - Слово удалено из стоп-листа
+        word:
+          type: string
+          description: Слово, к которому применилась операция (после trim).
+          examples:
+            - spam

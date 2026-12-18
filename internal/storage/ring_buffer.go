@@ -27,6 +27,10 @@ type RingBufferStorage struct {
 
 	totalEvents int64 // Сумма всех count в агрегаторе, для метрики TotalEventsCount
 
+	// Лимиты защищают память от высококардинальных и длинных запросов.
+	maxQueryLength   int
+	maxUniqueQueries int
+
 	currentBucket int64
 
 	cachedTop       []cachedEntry
@@ -66,6 +70,12 @@ func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts 
 	if opts.CacheTTL <= 0 {
 		opts.CacheTTL = defaults.CacheTTL
 	}
+	if opts.MaxQueryLength <= 0 {
+		opts.MaxQueryLength = defaults.MaxQueryLength
+	}
+	if opts.MaxUniqueQueries <= 0 {
+		opts.MaxUniqueQueries = defaults.MaxUniqueQueries
+	}
 
 	bucketCount := int(windowSize / bucketSize)
 	if bucketCount < 1 {
@@ -79,12 +89,18 @@ func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts 
 		}
 	}
 
+	metrics.StorageBucketCount.Set(float64(bucketCount))
+	metrics.StorageMaxUniqueQueries.Set(float64(opts.MaxUniqueQueries))
+	metrics.StorageWindowSeconds.Set(float64(bucketCount) * float64(bucketSeconds))
+
 	return &RingBufferStorage{
-		buckets:       buckets,
-		bucketCount:   bucketCount,
-		bucketSeconds: bucketSeconds,
-		aggregated:    make(map[string]int),
-		cacheTTL:      opts.CacheTTL,
+		buckets:          buckets,
+		bucketCount:      bucketCount,
+		bucketSeconds:    bucketSeconds,
+		aggregated:       make(map[string]int),
+		cacheTTL:         opts.CacheTTL,
+		maxQueryLength:   opts.MaxQueryLength,
+		maxUniqueQueries: opts.MaxUniqueQueries,
 
 		stopList: NewStopListWithFile(opts.StopListFile),
 		antiBot:  NewAntiBotWithConfig(opts.AntiBot),
@@ -92,6 +108,13 @@ func NewRingBufferStorageWithOptions(windowSize, bucketSize time.Duration, opts 
 }
 
 func (s *RingBufferStorage) Add(event models.SearchEvent) {
+	// Длинные query отбрасываем до попадания в карты и кэши:
+	// это защищает память от раздутых строк.
+	if s.maxQueryLength > 0 && len(event.Query) > s.maxQueryLength {
+		metrics.EventsProcessedTotal.WithLabelValues("query_too_long").Inc()
+		return
+	}
+
 	// Проверяем стоп-лист перед добавлением
 	if s.stopList.IsBlocked(event.Query) {
 		metrics.EventsProcessedTotal.WithLabelValues("blocked_stoplist").Inc()
@@ -133,6 +156,12 @@ func (s *RingBufferStorage) Add(event models.SearchEvent) {
 			}
 			s.currentBucket = eventBucket
 		}
+	}
+
+	// Новые уникальные query сверх лимита не принимаем, уже известные — принимаем.
+	if _, exists := s.aggregated[event.Query]; !exists && len(s.aggregated) >= s.maxUniqueQueries {
+		metrics.EventsProcessedTotal.WithLabelValues("cardinality_exceeded").Inc()
+		return
 	}
 
 	s.incrementBucket(eventBucket, event.Query)

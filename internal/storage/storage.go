@@ -24,15 +24,19 @@ type AntiBotConfig struct {
 
 // Options задает настраиваемые параметры хранилища.
 type Options struct {
-	CacheTTL     time.Duration
-	StopListFile string
-	AntiBot      AntiBotConfig
+	CacheTTL         time.Duration
+	StopListFile     string
+	MaxQueryLength   int
+	MaxUniqueQueries int
+	AntiBot          AntiBotConfig
 }
 
 // DefaultOptions возвращает параметры по умолчанию.
 func DefaultOptions() Options {
 	return Options{
-		CacheTTL: 500 * time.Millisecond,
+		CacheTTL:         500 * time.Millisecond,
+		MaxQueryLength:   256,
+		MaxUniqueQueries: 100000,
 		AntiBot: AntiBotConfig{
 			CacheSize:      100000,
 			MaxTokens:      3,

@@ -8,7 +8,7 @@ LOADTEST_CONCURRENCY ?= 50
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build run producer test test-race bench lint fmt fmt-check ci docker-up docker-down demo loadtest clean
+.PHONY: help build run producer test test-race bench lint fmt fmt-check ci docker-up docker-down demo loadtest test-integration smoke clean
 
 help: ## Показать доступные команды
 	@awk 'BEGIN {FS = ":.*## "}; /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -31,8 +31,8 @@ test: ## Запустить unit-тесты
 test-race: ## Запустить тесты с race detector и покрытием
 	$(GO) test ./... -race -count=1 -cover
 
-bench: ## Запустить бенчмарки storage
-	$(GO) test -bench=. -benchmem ./internal/storage/...
+bench: ## Запустить бенчмарки storage и consumer
+	$(GO) test -run='^$$' -bench=. -benchmem ./internal/storage/... ./internal/consumer/...
 
 fmt: ## Форматировать Go-код
 	$(GO) fmt ./...
@@ -63,6 +63,12 @@ loadtest: ## Нагрузочный тест API
 		-url "$(LOADTEST_URL)" \
 		-duration "$(LOADTEST_DURATION)" \
 		-concurrency "$(LOADTEST_CONCURRENCY)"
+
+test-integration: ## Интеграционный тест Kafka -> consumer -> API (нужен запущенный compose)
+	$(GO) test -tags=integration -count=1 -v ./internal/integration
+
+smoke: ## Smoke-проверка стека: демо-продюсер + метрики + API
+	bash scripts/smoke.sh
 
 clean: ## Удалить собранные бинарники
 	rm -rf bin

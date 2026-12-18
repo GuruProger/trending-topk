@@ -2,7 +2,7 @@ package api
 
 import (
 	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 )
@@ -15,7 +15,7 @@ func (h *Handler) getTrending(w http.ResponseWriter, r *http.Request) {
 
 	limit, err := strconv.Atoi(limitStr)
 	if err != nil || limit < 1 {
-		writeJSONError(w, http.StatusBadRequest, "Invalid limit parameter")
+		writeJSONError(w, r, http.StatusBadRequest, "Invalid limit parameter")
 		return
 	}
 
@@ -33,6 +33,6 @@ func (h *Handler) getTrending(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {
-		log.Printf("Ошибка кодирования JSON ответа: %v", err)
+		slog.Error("ошибка кодирования JSON ответа", "error", err)
 	}
 }

@@ -199,3 +199,90 @@ func TestStopList_ValidationErrorsAreJSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, "Некорректный JSON", resp["error"])
 }
+
+func TestStopList_DeleteBodyTooLargeRejected(t *testing.T) {
+	r, _ := newTestRouter()
+
+	body := `{"word":"` + strings.Repeat("a", 10_000) + `"}`
+	w := serve(r, http.MethodDelete, "/api/v1/stoplist/", body)
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+}
+
+func newRouterWithTokenOptions(opts ...api.Option) (chi.Router, *storage.RingBufferStorage) {
+	store := storage.NewRingBufferStorage(5*time.Minute, time.Second)
+	handler := api.NewHandler(store, opts...)
+	r := chi.NewRouter()
+	handler.RegisterRoutes(r)
+	return r, store
+}
+
+func TestStopList_TokenRotationAndReadRole(t *testing.T) {
+	r, _ := newRouterWithTokenOptions(
+		api.WithAPITokenRotation("write-new", "write-old"),
+		api.WithReadTokenRotation("read-new", "read-old"),
+	)
+
+	// GET стоп-листа принимает read- и write-токены, включая предыдущие.
+	for _, tc := range []struct {
+		name   string
+		header string
+		want   int
+	}{
+		{"missing", "", http.StatusUnauthorized},
+		{"wrong token", "Bearer wrong", http.StatusUnauthorized},
+		{"read current", "Bearer read-new", http.StatusOK},
+		{"read previous", "Bearer read-old", http.StatusOK},
+		{"write current", "Bearer write-new", http.StatusOK},
+		{"write previous", "Bearer write-old", http.StatusOK},
+		{"scheme case insensitive", "bearer read-new", http.StatusOK},
+		{"extra segment", "Bearer read-new extra", http.StatusUnauthorized},
+	} {
+		t.Run("GET_"+tc.name, func(t *testing.T) {
+			w := serveWithAuth(r, http.MethodGet, "/api/v1/stoplist/", "", tc.header)
+			assert.Equal(t, tc.want, w.Code)
+		})
+	}
+
+	// Write-эндпоинты принимают только write-токены (текущий и предыдущий).
+	for _, tc := range []struct {
+		name   string
+		header string
+		word   string
+		want   int
+	}{
+		{"read token forbidden", "Bearer read-new", "from-read", http.StatusUnauthorized},
+		{"read previous forbidden", "Bearer read-old", "from-read-old", http.StatusUnauthorized},
+		{"write current", "Bearer write-new", "from-write-new", http.StatusCreated},
+		{"write previous", "Bearer write-old", "from-write-old", http.StatusCreated},
+		{"wrong token", "Bearer wrong", "from-wrong", http.StatusUnauthorized},
+	} {
+		t.Run("POST_"+tc.name, func(t *testing.T) {
+			w := serveWithAuth(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"`+tc.word+`"}`, tc.header)
+			assert.Equal(t, tc.want, w.Code)
+		})
+	}
+
+	// DELETE также работает с предыдущим write-токеном.
+	w := serveWithAuth(r, http.MethodDelete, "/api/v1/stoplist/", `{"word":"from-write-old"}`, "Bearer write-old")
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestStopList_ReadOnlyTokenFailsClosedForWrites(t *testing.T) {
+	r, _ := newRouterWithTokenOptions(api.WithReadTokenRotation("read-only", ""))
+
+	// Без авторизации GET теперь защищён.
+	w := serve(r, http.MethodGet, "/api/v1/stoplist/", "")
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+
+	w = serveWithAuth(r, http.MethodGet, "/api/v1/stoplist/", "", "Bearer read-only")
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// Read-токен не даёт права на запись, а без write-токена запись запрещена всем.
+	w = serveWithAuth(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"spam"}`, "Bearer read-only")
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+
+	w = serve(r, http.MethodPost, "/api/v1/stoplist/", `{"word":"spam"}`)
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+}

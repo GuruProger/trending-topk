@@ -128,3 +128,67 @@ var StopListSize = promauto.NewGauge(
 		Help:      "Current number of words in the stoplist",
 	},
 )
+
+// APIInFlightRequests показывает количество одновременно обрабатываемых HTTP-запросов.
+// Помогает оценивать конкурентность и выбирать лимиты/таймауты.
+var APIInFlightRequests = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "api_in_flight_requests",
+		Help:      "Current number of in-flight HTTP requests",
+	},
+)
+
+// StorageWindowSeconds — настроенный размер скользящего окна в секундах.
+var StorageWindowSeconds = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "storage_window_seconds",
+		Help:      "Configured sliding window size in seconds",
+	},
+)
+
+// StorageBucketCount — количество бакетов в скользящем окне.
+var StorageBucketCount = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "storage_buckets",
+		Help:      "Number of buckets in the sliding window",
+	},
+)
+
+// StorageMaxUniqueQueries — настроенный лимит уникальных запросов в окне.
+var StorageMaxUniqueQueries = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "storage_max_unique_queries",
+		Help:      "Configured maximum number of unique queries in the sliding window",
+	},
+)
+
+// DedupCacheSize показывает текущий размер LRU-кэша дедупликации event_id.
+var DedupCacheSize = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "dedup_cache_size",
+		Help:      "Current number of entries in the consumer deduplication LRU cache",
+	},
+)
+
+// DedupCacheHitsTotal считает повторно доставленные event_id.
+var DedupCacheHitsTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "dedup_cache_hits_total",
+		Help:      "Total number of duplicate event_id detected by the deduplication cache",
+	},
+)
+
+// DedupCacheMissesTotal считает новые event_id, добавленные в кэш дедупликации.
+var DedupCacheMissesTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "dedup_cache_misses_total",
+		Help:      "Total number of new event_id added to the deduplication cache",
+	},
+)

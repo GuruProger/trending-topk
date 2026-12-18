@@ -3,7 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -21,7 +21,7 @@ func (h *Handler) getStopList(w http.ResponseWriter, r *http.Request) {
 		"words": words,
 		"count": len(words),
 	}); err != nil {
-		log.Printf("Ошибка кодирования JSON ответа: %v", err)
+		slog.Error("ошибка кодирования JSON ответа", "error", err)
 	}
 }
 
@@ -40,7 +40,7 @@ func (h *Handler) addToStopList(w http.ResponseWriter, r *http.Request) {
 		"message": "Слово добавлено в стоп-лист",
 		"word":    word,
 	}); err != nil {
-		log.Printf("Ошибка кодирования JSON ответа: %v", err)
+		slog.Error("ошибка кодирования JSON ответа", "error", err)
 	}
 }
 
@@ -58,7 +58,7 @@ func (h *Handler) removeFromStopList(w http.ResponseWriter, r *http.Request) {
 		"message": "Слово удалено из стоп-листа",
 		"word":    word,
 	}); err != nil {
-		log.Printf("Ошибка кодирования JSON ответа: %v", err)
+		slog.Error("ошибка кодирования JSON ответа", "error", err)
 	}
 }
 
@@ -73,17 +73,17 @@ func decodeStopListWord(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, "Слишком большой запрос")
+			writeJSONError(w, r, http.StatusRequestEntityTooLarge, "Слишком большой запрос")
 		} else {
-			log.Printf("Ошибка декодирования JSON запроса: %v", err)
-			writeJSONError(w, http.StatusBadRequest, "Некорректный JSON")
+			slog.Warn("ошибка декодирования JSON запроса", "error", err)
+			writeJSONError(w, r, http.StatusBadRequest, "Некорректный JSON")
 		}
 		return "", false
 	}
 
 	word := strings.TrimSpace(req.Word)
 	if word == "" {
-		writeJSONError(w, http.StatusBadRequest, "Слово не может быть пустым")
+		writeJSONError(w, r, http.StatusBadRequest, "Слово не может быть пустым")
 		return "", false
 	}
 	return word, true

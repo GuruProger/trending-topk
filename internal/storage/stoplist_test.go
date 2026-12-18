@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -198,4 +199,35 @@ func TestNewStorage_LoadsPersistedStopList(t *testing.T) {
 		StopListFile: path,
 	})
 	assert.True(t, second.GetStopList().IsBlocked("casino"))
+}
+
+func TestStopList_LoadReadErrorAndRenameFailureKeepInMemoryState(t *testing.T) {
+	// filePath — существующий каталог: чтение даёт ошибку (не ErrNotExist),
+	// а последующая атомарная запись не может заменить каталог файлом.
+	dir := t.TempDir()
+	sl := NewStopListWithFile(dir)
+	assert.Empty(t, sl.GetAll())
+
+	sl.Add("spam")
+	assert.True(t, sl.IsBlocked("spam"), "ошибка персистентности не должна ломать in-memory состояние")
+
+	entries, err := os.ReadDir(filepath.Dir(dir))
+	require.NoError(t, err)
+	for _, entry := range entries {
+		assert.False(t, strings.HasPrefix(entry.Name(), ".stoplist-"), "временный файл должен удаляться при ошибке rename")
+	}
+}
+
+func TestStopList_MkdirFailureKeepsInMemoryState(t *testing.T) {
+	base := t.TempDir()
+	blockingFile := filepath.Join(base, "not-a-dir")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0o600))
+
+	sl := NewStopListWithFile(filepath.Join(blockingFile, "stoplist.json"))
+	sl.Add("spam")
+
+	assert.True(t, sl.IsBlocked("spam"), "ошибка MkdirAll не должна мешать изменению стоп-листа в памяти")
+	info, err := os.Stat(blockingFile)
+	require.NoError(t, err)
+	assert.False(t, info.IsDir(), "файл на месте каталога не должен быть затёрт")
 }

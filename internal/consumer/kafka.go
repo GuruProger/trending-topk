@@ -3,7 +3,7 @@ package consumer
 import (
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -52,6 +52,7 @@ func WithDedupCacheSize(size int) Option {
 		cache, err := lru.New[string, struct{}](size)
 		if err == nil {
 			c.dedup = cache
+			metrics.DedupCacheSize.Set(float64(cache.Len()))
 		}
 	}
 }
@@ -83,17 +84,17 @@ func NewKafkaConsumer(brokers []string, topic, groupID string, startOffset int64
 // Start запускает чтение сообщений в бесконечном цикле.
 // Блокирует выполнение до вызова Stop или отмены контекста.
 func (c *KafkaConsumer) Start(ctx context.Context) error {
-	log.Println("Kafka consumer запущен")
+	slog.Info("kafka consumer запущен")
 	for {
 		msg, err := c.reader.ReadMessage(ctx)
 		if err != nil {
 			// Контекст отменен - завершаем работу
 			if ctx.Err() != nil {
-				log.Println("Kafka consumer остановлен")
+				slog.Info("kafka consumer остановлен")
 				//nolint:nilerr // отмена контекста — штатное завершение по graceful shutdown
 				return nil
 			}
-			log.Printf("Ошибка чтения из Kafka: %v", err)
+			slog.Error("ошибка чтения из kafka", "error", err)
 			continue
 		}
 
@@ -106,7 +107,7 @@ func (c *KafkaConsumer) Start(ctx context.Context) error {
 func (c *KafkaConsumer) handleMessage(value []byte) {
 	var event models.SearchEvent
 	if err := json.Unmarshal(value, &event); err != nil {
-		log.Printf("Ошибка десериализации сообщения: %v", err)
+		slog.Warn("ошибка десериализации сообщения", "error", err)
 		// Считаем битые сообщения отдельно, чтобы замечать проблемы со смежным сервисом
 		metrics.EventsProcessedTotal.WithLabelValues("invalid_json").Inc()
 		return
@@ -145,6 +146,12 @@ func (c *KafkaConsumer) isDuplicate(eventID string) bool {
 		return false
 	}
 	duplicate, _ := c.dedup.ContainsOrAdd(eventID, struct{}{})
+	if duplicate {
+		metrics.DedupCacheHitsTotal.Inc()
+	} else {
+		metrics.DedupCacheMissesTotal.Inc()
+	}
+	metrics.DedupCacheSize.Set(float64(c.dedup.Len()))
 	return duplicate
 }
 

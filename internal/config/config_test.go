@@ -13,77 +13,167 @@ func TestLoad_Defaults(t *testing.T) {
 
 	assert.Equal(t, "8080", cfg.Server.Port)
 	assert.Empty(t, cfg.Server.APIToken)
+	assert.Empty(t, cfg.Server.APITokenPrevious)
+	assert.Empty(t, cfg.Server.APIReadToken)
+	assert.Empty(t, cfg.Server.APIReadTokenPrevious)
+	assert.Equal(t, "*", cfg.Server.CORSAllowedOrigin)
+	assert.Equal(t, "info", cfg.Server.LogLevel)
+	assert.False(t, cfg.Server.EnablePprof)
 	assert.Equal(t, []string{"localhost:9092"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 100000, cfg.Kafka.DedupCacheSize)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, time.Second, cfg.Storage.BucketSize)
 	assert.Equal(t, 500*time.Millisecond, cfg.Storage.CacheTTL)
 	assert.Empty(t, cfg.Storage.StopListFile)
+	assert.Equal(t, 256, cfg.Storage.MaxQueryLength)
+	assert.Equal(t, 100000, cfg.Storage.MaxUniqueQueries)
 	assert.Equal(t, 100000, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 3, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 2*time.Second, cfg.Storage.AntiBot.RefillInterval)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.AntiBot.TTL)
+	assert.Equal(t, "trending-topk", cfg.Observability.ServiceName)
+	assert.Empty(t, cfg.Observability.TracingEndpoint)
+	assert.Equal(t, 1.0, cfg.Observability.TracingSampleRatio)
 	require.NoError(t, cfg.Validate())
 }
 
-func TestLoad_StorageEnvOverrides(t *testing.T) {
+func TestLoad_EnvOverrides(t *testing.T) {
+	t.Setenv("SERVER_PORT", "9090")
+	t.Setenv("API_TOKEN", "secret-token")
+	t.Setenv("API_TOKEN_PREVIOUS", "old-token")
+	t.Setenv("API_READ_TOKEN", "read-token")
+	t.Setenv("API_READ_TOKEN_PREVIOUS", "old-read-token")
+	t.Setenv("CORS_ALLOWED_ORIGIN", "https://widget.example")
+	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("ENABLE_PPROF", "true")
+	t.Setenv("KAFKA_BROKERS", " kafka-1:9092, kafka-2:9093 , ")
 	t.Setenv("STORAGE_WINDOW_SIZE", "10m")
 	t.Setenv("STORAGE_BUCKET_SIZE", "2s")
 	t.Setenv("STORAGE_CACHE_TTL", "250ms")
 	t.Setenv("STORAGE_STOPLIST_FILE", "/tmp/stoplist.json")
+	t.Setenv("STORAGE_MAX_QUERY_LENGTH", "128")
+	t.Setenv("STORAGE_MAX_UNIQUE_QUERIES", "5000")
 	t.Setenv("ANTIBOT_CACHE_SIZE", "500")
 	t.Setenv("ANTIBOT_MAX_TOKENS", "7")
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "1500ms")
 	t.Setenv("ANTIBOT_TTL", "10m")
 	t.Setenv("CONSUMER_DEDUP_CACHE_SIZE", "2500")
-	t.Setenv("API_TOKEN", "secret-token")
+	t.Setenv("OTEL_SERVICE_NAME", "trending-test")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318")
+	t.Setenv("OTEL_TRACES_SAMPLE_RATIO", "0.25")
 
 	cfg := Load()
 
+	assert.Equal(t, "9090", cfg.Server.Port)
+	assert.Equal(t, "secret-token", cfg.Server.APIToken)
+	assert.Equal(t, "old-token", cfg.Server.APITokenPrevious)
+	assert.Equal(t, "read-token", cfg.Server.APIReadToken)
+	assert.Equal(t, "old-read-token", cfg.Server.APIReadTokenPrevious)
+	assert.Equal(t, "https://widget.example", cfg.Server.CORSAllowedOrigin)
+	assert.Equal(t, "debug", cfg.Server.LogLevel)
+	assert.True(t, cfg.Server.EnablePprof)
+	assert.Equal(t, []string{"kafka-1:9092", "kafka-2:9093"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 10*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, 2*time.Second, cfg.Storage.BucketSize)
 	assert.Equal(t, 250*time.Millisecond, cfg.Storage.CacheTTL)
 	assert.Equal(t, "/tmp/stoplist.json", cfg.Storage.StopListFile)
+	assert.Equal(t, 128, cfg.Storage.MaxQueryLength)
+	assert.Equal(t, 5000, cfg.Storage.MaxUniqueQueries)
 	assert.Equal(t, 500, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 7, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 1500*time.Millisecond, cfg.Storage.AntiBot.RefillInterval)
 	assert.Equal(t, 10*time.Minute, cfg.Storage.AntiBot.TTL)
 	assert.Equal(t, 2500, cfg.Kafka.DedupCacheSize)
-	assert.Equal(t, "secret-token", cfg.Server.APIToken)
+	assert.Equal(t, "trending-test", cfg.Observability.ServiceName)
+	assert.Equal(t, "http://otel-collector:4318", cfg.Observability.TracingEndpoint)
+	assert.Equal(t, 0.25, cfg.Observability.TracingSampleRatio)
 	require.NoError(t, cfg.Validate())
 }
 
 func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "")
+	t.Setenv("ENABLE_PPROF", "maybe")
+	t.Setenv("KAFKA_BROKERS", " , , ")
 	t.Setenv("STORAGE_WINDOW_SIZE", "not-a-duration")
 	t.Setenv("STORAGE_BUCKET_SIZE", "0s")
 	t.Setenv("STORAGE_CACHE_TTL", "not-a-duration")
+	t.Setenv("STORAGE_MAX_QUERY_LENGTH", "0")
+	t.Setenv("STORAGE_MAX_UNIQUE_QUERIES", "-1")
 	t.Setenv("ANTIBOT_CACHE_SIZE", "-5")
 	t.Setenv("ANTIBOT_MAX_TOKENS", "abc")
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "0s")
 	t.Setenv("ANTIBOT_TTL", "-1m")
 	t.Setenv("CONSUMER_DEDUP_CACHE_SIZE", "-10")
+	t.Setenv("OTEL_TRACES_SAMPLE_RATIO", "not-a-float")
 
 	cfg := Load()
 
+	assert.Equal(t, "info", cfg.Server.LogLevel)
+	assert.False(t, cfg.Server.EnablePprof)
+	assert.Equal(t, []string{"localhost:9092"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, time.Second, cfg.Storage.BucketSize)
 	assert.Equal(t, 500*time.Millisecond, cfg.Storage.CacheTTL)
+	assert.Equal(t, 256, cfg.Storage.MaxQueryLength)
+	assert.Equal(t, 100000, cfg.Storage.MaxUniqueQueries)
 	assert.Equal(t, 100000, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 3, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 2*time.Second, cfg.Storage.AntiBot.RefillInterval)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.AntiBot.TTL)
 	assert.Equal(t, 100000, cfg.Kafka.DedupCacheSize)
+	assert.Equal(t, 1.0, cfg.Observability.TracingSampleRatio)
+	assert.Empty(t, cfg.Observability.TracingEndpoint)
+	require.NoError(t, cfg.Validate())
+}
+
+func TestLoad_InvalidTracingEndpointIsRejectedByValidate(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://wrong")
+
+	cfg := Load()
+
+	assert.Equal(t, "ftp://wrong", cfg.Observability.TracingEndpoint)
+	assert.Error(t, cfg.Validate(), "некорректный OTLP endpoint должен отклоняться валидацией")
+}
+
+func TestLoad_EmptyEnvValuesForNewServerSettings(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "warn")
+	t.Setenv("CORS_ALLOWED_ORIGIN", "")
+	t.Setenv("ENABLE_PPROF", "on")
+	t.Setenv("OTEL_TRACES_SAMPLE_RATIO", "0")
+
+	cfg := Load()
+
+	assert.Equal(t, "warn", cfg.Server.LogLevel)
+	assert.Empty(t, cfg.Server.CORSAllowedOrigin, "явно пустой origin выключает CORS")
+	assert.True(t, cfg.Server.EnablePprof)
+	assert.Equal(t, 0.0, cfg.Observability.TracingSampleRatio)
+	require.NoError(t, cfg.Validate())
 }
 
 func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 	valid := func() *Config {
 		return &Config{
-			Server: ServerConfig{Port: "8080"},
+			Server: ServerConfig{
+				Port:              "8080",
+				CORSAllowedOrigin: "*",
+				LogLevel:          "info",
+			},
 			Kafka: KafkaConfig{
-				Brokers:        []string{"localhost:9092"},
+				Brokers:        []string{"localhost:9092", "kafka-2:9093"},
 				DedupCacheSize: 1000,
 			},
-			Storage: StorageConfig{WindowSize: 5 * time.Minute, BucketSize: time.Second, CacheTTL: 500 * time.Millisecond, AntiBot: AntiBotConfig{CacheSize: 100, MaxTokens: 3, RefillInterval: time.Second, TTL: time.Minute}},
+			Storage: StorageConfig{
+				WindowSize:       5 * time.Minute,
+				BucketSize:       time.Second,
+				CacheTTL:         500 * time.Millisecond,
+				MaxQueryLength:   256,
+				MaxUniqueQueries: 100000,
+				AntiBot:          AntiBotConfig{CacheSize: 100, MaxTokens: 3, RefillInterval: time.Second, TTL: time.Minute},
+			},
+			Observability: ObservabilityConfig{
+				ServiceName:        "trending-topk",
+				TracingSampleRatio: 1.0,
+			},
 		}
 	}
 
@@ -94,15 +184,27 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 		{"empty port", func(c *Config) { c.Server.Port = "" }},
 		{"non-numeric port", func(c *Config) { c.Server.Port = "http" }},
 		{"port out of range", func(c *Config) { c.Server.Port = "70000" }},
+		{"unknown log level", func(c *Config) { c.Server.LogLevel = "verbose" }},
 		{"empty brokers", func(c *Config) { c.Kafka.Brokers = nil }},
 		{"blank broker", func(c *Config) { c.Kafka.Brokers = []string{"localhost:9092", " "} }},
+		{"broker without port", func(c *Config) { c.Kafka.Brokers = []string{"kafka"} }},
+		{"broker without host", func(c *Config) { c.Kafka.Brokers = []string{":9092"} }},
+		{"broker non-numeric port", func(c *Config) { c.Kafka.Brokers = []string{"kafka:abc"} }},
+		{"broker port out of range", func(c *Config) { c.Kafka.Brokers = []string{"kafka:70000"} }},
 		{"zero dedup cache", func(c *Config) { c.Kafka.DedupCacheSize = 0 }},
 		{"bucket below second", func(c *Config) { c.Storage.BucketSize = 500 * time.Millisecond }},
 		{"bucket fractional seconds", func(c *Config) { c.Storage.BucketSize = 1500 * time.Millisecond }},
 		{"window smaller than bucket", func(c *Config) { c.Storage.WindowSize = 500 * time.Millisecond }},
 		{"window not divisible", func(c *Config) { c.Storage.WindowSize = 5*time.Second + 500*time.Millisecond }},
 		{"zero cache ttl", func(c *Config) { c.Storage.CacheTTL = 0 }},
+		{"zero max query length", func(c *Config) { c.Storage.MaxQueryLength = 0 }},
+		{"zero max unique queries", func(c *Config) { c.Storage.MaxUniqueQueries = 0 }},
 		{"zero anti-bot max tokens", func(c *Config) { c.Storage.AntiBot.MaxTokens = 0 }},
+		{"empty otel service name", func(c *Config) { c.Observability.ServiceName = " " }},
+		{"invalid otel endpoint scheme", func(c *Config) { c.Observability.TracingEndpoint = "grpc://collector:4317" }},
+		{"invalid otel endpoint without host", func(c *Config) { c.Observability.TracingEndpoint = "http://" }},
+		{"otel sample ratio above one", func(c *Config) { c.Observability.TracingSampleRatio = 1.1 }},
+		{"otel sample ratio below zero", func(c *Config) { c.Observability.TracingSampleRatio = -0.1 }},
 	}
 
 	for _, tc := range cases {

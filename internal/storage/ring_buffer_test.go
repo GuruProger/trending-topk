@@ -412,3 +412,75 @@ func TestRingBufferStorage_ConcurrentGetTopSingleFlight(t *testing.T) {
 
 	assert.Equal(t, before+1, cacheRebuildCount(t), "параллельные читатели должны пересобирать кэш только один раз")
 }
+
+func eventsProcessedCount(t *testing.T, status string) float64 {
+	t.Helper()
+	var m dto.Metric
+	counter := metrics.EventsProcessedTotal.WithLabelValues(status)
+	require.NoError(t, counter.Write(&m))
+	return m.GetCounter().GetValue()
+}
+
+func TestRingBufferStorage_RejectsQueryOverMaxLength(t *testing.T) {
+	opts := DefaultOptions()
+	opts.MaxQueryLength = 10
+	store := NewRingBufferStorageWithOptions(5*time.Minute, time.Second, opts)
+
+	beforeTooLong := eventsProcessedCount(t, "query_too_long")
+	now := time.Now().UnixMilli()
+
+	store.Add(models.SearchEvent{Query: "01234567890", Timestamp: now, UserID: "user-1"})
+	store.Add(models.SearchEvent{Query: "0123456789", Timestamp: now, UserID: "user-1"})
+
+	assert.Equal(t, beforeTooLong+1, eventsProcessedCount(t, "query_too_long"))
+	assert.Equal(t, []string{"0123456789"}, store.GetTop(10))
+
+	total, _ := store.antiBot.Stats()
+	assert.Equal(t, int64(1), total, "слишком длинный query должен отбрасываться до анти-бота и его LRU")
+}
+
+func TestRingBufferStorage_LimitsUniqueQueries(t *testing.T) {
+	opts := DefaultOptions()
+	opts.MaxUniqueQueries = 2
+	opts.CacheTTL = time.Millisecond
+	opts.AntiBot.MaxTokens = 10
+	store := NewRingBufferStorageWithOptions(4*time.Second, time.Second, opts)
+
+	base := time.Now().Unix()
+	store.Add(models.SearchEvent{Query: "q1", Timestamp: base * 1000, UserID: "user-1"})
+	store.Add(models.SearchEvent{Query: "q2", Timestamp: base * 1000, UserID: "user-2"})
+
+	beforeExceeded := eventsProcessedCount(t, "cardinality_exceeded")
+	store.Add(models.SearchEvent{Query: "q3", Timestamp: base * 1000, UserID: "user-3"})
+	assert.Equal(t, beforeExceeded+1, eventsProcessedCount(t, "cardinality_exceeded"))
+	assert.Equal(t, []string{"q1", "q2"}, store.GetTop(10))
+
+	// Уже известный query принимается и при заполненном лимите.
+	store.Add(models.SearchEvent{Query: "q1", Timestamp: base * 1000, UserID: "user-4"})
+	store.mu.RLock()
+	assert.Len(t, store.aggregated, 2)
+	assert.Equal(t, 2, store.aggregated["q1"])
+	store.mu.RUnlock()
+
+	// После прокрутки окна старые уникальные ключи освобождают место новым.
+	store.Add(models.SearchEvent{Query: "q4", Timestamp: (base + 5) * 1000, UserID: "user-5"})
+	store.mu.RLock()
+	assert.Equal(t, map[string]int{"q4": 1}, store.aggregated)
+	store.mu.RUnlock()
+
+	time.Sleep(2 * time.Millisecond)
+	assert.Equal(t, []string{"q4"}, store.GetTop(10))
+}
+
+func TestRingBufferStorage_ExposesWindowMetrics(t *testing.T) {
+	NewRingBufferStorage(10*time.Second, 2*time.Second)
+
+	var buckets, maxUnique, window dto.Metric
+	require.NoError(t, metrics.StorageBucketCount.Write(&buckets))
+	require.NoError(t, metrics.StorageMaxUniqueQueries.Write(&maxUnique))
+	require.NoError(t, metrics.StorageWindowSeconds.Write(&window))
+
+	assert.Equal(t, float64(5), buckets.GetGauge().GetValue())
+	assert.Equal(t, float64(DefaultOptions().MaxUniqueQueries), maxUnique.GetGauge().GetValue())
+	assert.Equal(t, float64(10), window.GetGauge().GetValue())
+}

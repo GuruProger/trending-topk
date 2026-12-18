@@ -1,9 +1,9 @@
 package api
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -13,8 +13,9 @@ import (
 )
 
 type Handler struct {
-	storage  storage.TrendingStorage
-	apiToken string
+	storage     storage.TrendingStorage
+	writeTokens []string
+	readTokens  []string
 }
 
 // Option настраивает Handler.
@@ -23,9 +24,34 @@ type Option func(*Handler)
 // WithAPIToken включает обязательную авторизацию Bearer-токеном
 // для изменения стоп-листа (POST/DELETE). Пустой токен отключает проверку.
 func WithAPIToken(token string) Option {
+	return WithAPITokenRotation(token, "")
+}
+
+// WithAPITokenRotation задаёт текущий и предыдущий write-токены для ротации.
+// На время ротации принимаются оба; пустые значения игнорируются.
+func WithAPITokenRotation(current, previous string) Option {
 	return func(h *Handler) {
-		h.apiToken = token
+		h.writeTokens = compactTokens(current, previous)
 	}
+}
+
+// WithReadTokenRotation задаёт текущий и предыдущий read-only токены для GET стоп-листа.
+// Если read-токены не заданы, чтение стоп-листа остаётся публичным (обратная совместимость).
+// При заданных read-токенах валидный write-токен также даёт доступ на чтение.
+func WithReadTokenRotation(current, previous string) Option {
+	return func(h *Handler) {
+		h.readTokens = compactTokens(current, previous)
+	}
+}
+
+func compactTokens(tokens ...string) []string {
+	result := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if token = strings.TrimSpace(token); token != "" {
+			result = append(result, token)
+		}
+	}
+	return result
 }
 
 func NewHandler(store storage.TrendingStorage, opts ...Option) *Handler {
@@ -39,10 +65,11 @@ func NewHandler(store storage.TrendingStorage, opts ...Option) *Handler {
 func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/api/v1/trending", h.getTrending)
 	r.Get("/health", h.healthCheck)
+	r.Get("/openapi.yaml", h.getOpenAPI)
 
 	// Регистрируем эндпоинты стоп-листа как со слешем на конце, так и без него.
 	for _, pattern := range []string{"/api/v1/stoplist/", "/api/v1/stoplist"} {
-		r.Get(pattern, h.getStopList)
+		r.Get(pattern, h.withReadAuth(h.getStopList))
 		r.Post(pattern, h.withWriteAuth(h.addToStopList))
 		r.Delete(pattern, h.withWriteAuth(h.removeFromStopList))
 	}
@@ -51,21 +78,42 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 func (h *Handler) healthCheck(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write([]byte("OK")); err != nil {
-		log.Printf("Ошибка записи health check ответа: %v", err)
+		slog.Error("ошибка записи health check ответа", "error", err)
 	}
 }
 
-// withWriteAuth проверяет Bearer-токен, если он сконфигурирован,
-// и возвращает единый JSON-ответ 401 при ошибке авторизации.
+// hasAnyAuth сообщает, настроена ли авторизация хотя бы для одного вида токенов.
+// Если настроен только read-токен, записи всё равно запрещены (fail-closed).
+func (h *Handler) hasAnyAuth() bool {
+	return len(h.writeTokens) > 0 || len(h.readTokens) > 0
+}
+
+// withWriteAuth проверяет Bearer-токен, если сконфигурирована авторизация,
+// и возвращает единый JSON-ответ 401 при ошибке.
 func (h *Handler) withWriteAuth(next http.HandlerFunc) http.HandlerFunc {
+	return h.writeAuthMiddleware(next).ServeHTTP
+}
+
+func (h *Handler) writeAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.hasAnyAuth() && !requestAuthorized(r, h.writeTokens) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="trending-topk"`)
+			writeJSONError(w, r, http.StatusUnauthorized, "Unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// withReadAuth защищает чтение стоп-листа, только если настроены read-токены.
+func (h *Handler) withReadAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if h.apiToken != "" {
-			const prefix = "Bearer "
-			header := r.Header.Get("Authorization")
-			token := strings.TrimPrefix(header, prefix)
-			if !strings.HasPrefix(header, prefix) ||
-				subtle.ConstantTimeCompare([]byte(token), []byte(h.apiToken)) != 1 {
-				writeJSONError(w, http.StatusUnauthorized, "Unauthorized")
+		if len(h.readTokens) > 0 {
+			authorized := requestAuthorized(r, h.readTokens) ||
+				(len(h.writeTokens) > 0 && requestAuthorized(r, h.writeTokens))
+			if !authorized {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="trending-topk"`)
+				writeJSONError(w, r, http.StatusUnauthorized, "Unauthorized")
 				return
 			}
 		}
@@ -73,11 +121,34 @@ func (h *Handler) withWriteAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// writeJSONError пишет единый формат ошибки: {"error": "..."}.
-func writeJSONError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(map[string]string{"error": message}); err != nil {
-		log.Printf("Ошибка кодирования JSON ошибки: %v", err)
+func requestAuthorized(r *http.Request, tokens []string) bool {
+	if len(tokens) == 0 {
+		return false
 	}
+	token, ok := bearerToken(r)
+	if !ok {
+		return false
+	}
+	return tokenMatchesAny(token, tokens)
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	header := r.Header.Get("Authorization")
+	scheme, token, found := strings.Cut(header, " ")
+	if !found || token == "" || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	return token, true
+}
+
+// tokenMatchesAny сравнивает SHA-256 хэши токенов константным по времени способом.
+// Хэширование скрывает длину токена и позволяет единообразно проверять несколько токенов.
+func tokenMatchesAny(token string, tokens []string) bool {
+	sum := sha256.Sum256([]byte(token))
+	matched := 0
+	for _, candidate := range tokens {
+		candidateSum := sha256.Sum256([]byte(candidate))
+		matched |= subtle.ConstantTimeCompare(sum[:], candidateSum[:])
+	}
+	return matched == 1
 }

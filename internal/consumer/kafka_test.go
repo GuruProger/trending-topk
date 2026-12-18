@@ -305,3 +305,25 @@ func TestKafkaConsumer_StopClosesReader(t *testing.T) {
 	require.NoError(t, c.Stop())
 	assert.True(t, reader.closed.Load())
 }
+
+func TestKafkaConsumer_DedupMetrics(t *testing.T) {
+	store := newRecordingStorage()
+	c := &KafkaConsumer{storage: store}
+	WithDedupCacheSize(10)(c)
+
+	hitsCounter := metrics.DedupCacheHitsTotal
+	missesCounter := metrics.DedupCacheMissesTotal
+	hitsBefore := counterValue(t, hitsCounter)
+	missesBefore := counterValue(t, missesCounter)
+
+	msg := []byte(`{"event_id":"metric-evt-1","query":"iphone","timestamp":1716800000000,"user_id":"u1"}`)
+	c.handleMessage(msg)
+	c.handleMessage(msg)
+
+	assert.Equal(t, missesBefore+1, counterValue(t, missesCounter))
+	assert.Equal(t, hitsBefore+1, counterValue(t, hitsCounter))
+
+	var gauge dto.Metric
+	require.NoError(t, metrics.DedupCacheSize.Write(&gauge))
+	assert.Equal(t, float64(1), gauge.GetGauge().GetValue())
+}

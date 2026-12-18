@@ -3,7 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,7 +44,7 @@ func NewStopListWithFile(path string) *StopList {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("Не удалось прочитать стоп-лист %s: %v", path, err)
+			slog.Error("не удалось прочитать стоп-лист", "path", path, "error", err)
 		}
 		return s
 	}
@@ -54,7 +54,7 @@ func NewStopListWithFile(path string) *StopList {
 
 	var words []string
 	if err := json.Unmarshal(data, &words); err != nil {
-		log.Printf("Не удалось разобрать стоп-лист %s: %v", path, err)
+		slog.Error("не удалось разобрать стоп-лист", "path", path, "error", err)
 		return s
 	}
 	for _, word := range words {
@@ -139,20 +139,20 @@ func (s *StopList) persist() {
 
 	data, err := json.MarshalIndent(words, "", "  ")
 	if err != nil {
-		log.Printf("Не удалось сериализовать стоп-лист: %v", err)
+		slog.Error("не удалось сериализовать стоп-лист", "error", err)
 		return
 	}
 	data = append(data, '\n')
 
 	dir := filepath.Dir(s.filePath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Printf("Не удалось создать каталог стоп-листа %s: %v", dir, err)
+		slog.Error("не удалось создать каталог стоп-листа", "dir", dir, "error", err)
 		return
 	}
 
 	tmp, err := os.CreateTemp(dir, ".stoplist-*.tmp")
 	if err != nil {
-		log.Printf("Не удалось создать временный файл стоп-листа: %v", err)
+		slog.Error("не удалось создать временный файл стоп-листа", "dir", dir, "error", err)
 		return
 	}
 	tmpName := tmp.Name()
@@ -162,22 +162,22 @@ func (s *StopList) persist() {
 	}
 
 	if _, err := tmp.Write(data); err != nil {
-		log.Printf("Не удалось записать стоп-лист: %v", err)
+		slog.Error("не удалось записать стоп-лист", "path", s.filePath, "error", err)
 		cleanup()
 		return
 	}
 	if err := tmp.Sync(); err != nil {
-		log.Printf("Не удалось синхронизировать стоп-лист: %v", err)
+		slog.Error("не удалось синхронизировать стоп-лист", "path", s.filePath, "error", err)
 		cleanup()
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		log.Printf("Не удалось закрыть временный файл стоп-листа: %v", err)
+		slog.Error("не удалось закрыть временный файл стоп-листа", "path", tmpName, "error", err)
 		_ = os.Remove(tmpName)
 		return
 	}
 	if err := os.Rename(tmpName, s.filePath); err != nil {
-		log.Printf("Не удалось заменить файл стоп-листа %s: %v", s.filePath, err)
+		slog.Error("не удалось заменить файл стоп-листа", "path", s.filePath, "error", err)
 		_ = os.Remove(tmpName)
 	}
 }

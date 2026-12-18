@@ -64,7 +64,15 @@ docker compose --profile demo run --rm producer
 
 # 3. Проверяем результат
 curl "http://localhost:8080/api/v1/trending?limit=10"
+
+# 4. Smoke-проверка: демо-продюсер + ожидаемые метрики + API (быстро, ~3с)
+make smoke
 ```
+
+Демо-продюсер отправляет 15 событий двумя батчами и детерминированно демонстрирует работу анти-бота:
+**9 `accepted` + 6 `blocked_antibot`** (5 событий бота → 3/2, 4 разных запроса → 4/0, ещё 3 спама → 0/3,
+пауза чуть больше `ANTIBOT_REFILL_INTERVAL`, затем 2 спама → 1/1 и 1 событие второго бота → 1/0).
+`scripts/smoke.sh` проверяет прирост этих счётчиков и ответ `/api/v1/trending`.
 
 > `kafka-init` — одноразовый контейнер: создаёт топик `search_events` до старта consumer'а и завершается с кодом `0`.
 > Это исключает ситуацию, когда consumer вступает в группу раньше, чем появился топик, и навсегда остаётся с нулём
@@ -83,21 +91,29 @@ docker compose down -v    # остановить и удалить volume'ы
 |------------|------------------------------|-------------------|
 | API        | http://localhost:8080        | —                 |
 | Health     | http://localhost:8080/health | —                 |
+| OpenAPI    | http://localhost:8080/openapi.yaml | —           |
 | Metrics    | http://localhost:8080/metrics| —                 |
 | Prometheus | http://localhost:9090        | —                 |
 | Алерты     | http://localhost:9090/alerts | —                 |
 | Grafana    | http://localhost:3000        | `admin` / `admin` |
 
 Стоп-лист в Docker сохраняется в volume `stoplist_data` (`/data/stoplist.json`) и переживает рестарт контейнера.
-Запись в стоп-лист (`POST`/`DELETE`) можно защитить токеном через `API_TOKEN`.
+Запись в стоп-лист (`POST`/`DELETE`) защищается Bearer-токеном `API_TOKEN`, чтение можно закрыть отдельным
+read-only токеном `API_READ_TOKEN`. Токены поддерживают ротацию через `*_PREVIOUS`-переменные.
 
 ### Конфигурация (env)
 
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
 | `SERVER_PORT` | `8080` | Порт HTTP API (1..65535) |
-| `API_TOKEN` | пусто | Bearer-токен для `POST`/`DELETE` стоп-листа; пусто — без авторизации |
-| `KAFKA_BROKERS` | `localhost:9092` | Адреса брокеров Kafka |
+| `API_TOKEN` | пусто | Bearer-токен для `POST`/`DELETE` стоп-листа (и pprof); пусто — запись без авторизации |
+| `API_TOKEN_PREVIOUS` | пусто | Предыдущий write-токен на время ротации; принимается наравне с `API_TOKEN` |
+| `API_READ_TOKEN` | пусто | Bearer-токен только для `GET` стоп-листа; пусто — чтение публичное (если не задан только `API_READ_TOKEN_PREVIOUS`) |
+| `API_READ_TOKEN_PREVIOUS` | пусто | Предыдущий read-токен на время ротации |
+| `CORS_ALLOWED_ORIGIN` | `*` | `*`, origin или список origin через запятую; пусто — CORS выключен |
+| `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error`; JSON-логи в stdout |
+| `ENABLE_PPROF` | `false` | Включает `/debug/pprof/*` (если задан `API_TOKEN` — требует write-токен) |
+| `KAFKA_BROKERS` | `localhost:9092` | Адреса брокеров Kafka через запятую; каждый в формате `host:port` |
 | `KAFKA_TOPIC` | `search_events` | Топик с событиями |
 | `KAFKA_GROUP_ID` | `trending_service` | Consumer group |
 | `CONSUMER_DEDUP_CACHE_SIZE` | `100000` | Размер LRU-кэша дедупликации по `event_id` |
@@ -105,14 +121,21 @@ docker compose down -v    # остановить и удалить volume'ы
 | `STORAGE_BUCKET_SIZE` | `1s` | Бакет окна; кратен секунде и делит окно нацело |
 | `STORAGE_CACHE_TTL` | `500ms` | TTL кэша топа |
 | `STORAGE_STOPLIST_FILE` | пусто | JSON-файл стоп-листа; пусто — только память (в Docker `/data/stoplist.json`) |
+| `STORAGE_MAX_QUERY_LENGTH` | `256` | Максимальная длина `query` в байтах; длиннее — `query_too_long` до анти-бота/хранения |
+| `STORAGE_MAX_UNIQUE_QUERIES` | `100000` | Максимум уникальных query в окне; новые сверх лимита — `cardinality_exceeded` |
 | `ANTIBOT_CACHE_SIZE` | `100000` | Размер LRU-кэша анти-бота |
 | `ANTIBOT_MAX_TOKENS` | `3` | Токенов на пару `(user_id, query)` |
 | `ANTIBOT_REFILL_INTERVAL` | `2s` | Интервал восстановления токена |
 | `ANTIBOT_TTL` | `5m` | TTL записи в LRU-кэше анти-бота |
+| `OTEL_SERVICE_NAME` | `trending-topk` | Имя сервиса в OTel resource |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | пусто | Базовый OTLP/HTTP endpoint коллектора; пусто — трейсинг выключен (no-op) |
+| `OTEL_TRACES_SAMPLE_RATIO` | `1.0` | Доля сэмплируемых трейсов `0..1` |
 
-Синтаксически битые значения (не число, не duration, `<= 0`) заменяются значениями по умолчанию. Семантически
-несовместимая конфигурация (порт вне `1..65535`, бакет меньше секунды или не кратен ей, окно меньше бакета или не
-делится на бакет нацело) останавливает старт сервиса с понятной ошибкой.
+Синтаксически битые значения (не число, не duration, вне допустимого диапазона, пустой `LOG_LEVEL`) заменяются
+значениями по умолчанию. Семантически несовместимая конфигурация (порт вне `1..65535`, брокер не `host:port`,
+бакет меньше секунды или не кратен ей, окно меньше бакета или не делится на бакет нацело, неположительные лимиты,
+некорректный OTLP-endpoint) останавливает старт сервиса с понятной ошибкой. `KAFKA_BROKERS=a:9092,b:9092`
+поддерживается — пробелы вокруг адресов обрезаются.
 
 Пример включения авторизации записи стоп-листа:
 
@@ -123,6 +146,11 @@ curl -X POST http://localhost:8080/api/v1/stoplist/ \
   -H "Content-Type: application/json" \
   -d '{"word":"spam"}'
 ```
+
+Ротация без простоя: задайте новый токен в `API_TOKEN`/`API_READ_TOKEN`, а старый — в `API_TOKEN_PREVIOUS`/
+`API_READ_TOKEN_PREVIOUS`, перезапустите сервис, переключите клиентов и уберите `*_PREVIOUS`. Read-токен не даёт
+права на запись; write-токен по-прежнему может читать стоп-лист. Если задан только read-токен, запись запрещена
+(fail-closed), пока не появится write-токен.
 
 ### Локальная разработка
 
@@ -162,31 +190,44 @@ docker compose down -v && docker compose up -d --build   # чистый пере
 ```
 trending-topk/
 ├── cmd/
-│   ├── server/main.go              # Точка входа, graceful shutdown, /metrics
-│   ├── producer/main.go            # Mock-продюсер для тестирования
+│   ├── server/main.go              # Точка входа, логирование, OTel, graceful shutdown
+│   ├── server/main_test.go         # Тесты shutdown, ошибок сервера/consumer, полной обвязки
+│   ├── producer/main.go            # Демо-продюсер (батчи, анти-бот 9 accepted / 6 blocked)
 │   └── loadtest/                   # Нагрузочный генератор HTTP API + тесты
 ├── internal/
 │   ├── api/
-│   │   ├── handler.go              # Роуты и Bearer-авторизация записи
+│   │   ├── handler.go              # Роуты, Bearer auth write/read и ротация токенов
 │   │   ├── trending.go             # GET /api/v1/trending
 │   │   ├── stoplist.go             # CRUD /api/v1/stoplist/ (лимит тела 4KB)
-│   │   ├── metrics_middleware.go   # Prometheus middleware для HTTP
-│   │   └── *_test.go               # HTTP-тесты хендлеров
+│   │   ├── openapi.go              # Встроенная OpenAPI-спека GET /openapi.yaml
+│   │   ├── openapi.yaml            # Спецификация OpenAPI 3.1.0
+│   │   ├── pprof.go                # Опциональный /debug/pprof/* под write-токеном
+│   │   ├── middleware.go           # Request ID, JSON access-log, recoverer, CORS
+│   │   ├── metrics_middleware.go   # Prometheus middleware + in-flight gauge
+│   │   └── *_test.go               # HTTP и middleware-тесты
 │   ├── config/
-│   │   ├── config.go               # Env-конфигурация и валидация
+│   │   ├── config.go               # Env-конфигурация (CSV брокеры, OTel, лимиты) и валидация
 │   │   └── config_test.go
 │   ├── consumer/
-│   │   ├── kafka.go                # Consumer: валидация, дедупликация event_id
-│   │   └── kafka_test.go           # Тесты цикла, handleMessage и дедупликации
-│   ├── metrics/metrics.go          # Определения всех Prometheus-метрик
+│   │   ├── kafka.go                # Consumer: валидация, дедупликация event_id, метрики
+│   │   ├── kafka_test.go           # Тесты цикла, handleMessage и дедупликации
+│   │   └── kafka_bench_test.go     # Бенчмарки handleMessage (unique/duplicate)
+│   ├── integration/
+│   │   └── pipeline_test.go        # Compose E2E Kafka -> consumer -> API (тег integration)
+│   ├── observability/
+│   │   ├── logger.go               # JSON slog-логгер по LOG_LEVEL
+│   │   └── tracing.go              # Опциональный OTLP/HTTP экспорт трейсов
+│   ├── metrics/metrics.go          # Определения 18 Prometheus-метрик
 │   ├── models/event.go             # Контракт SearchEvent (включая event_id)
 │   └── storage/
 │       ├── storage.go              # Интерфейс TrendingStorage и Options
-│       ├── ring_buffer.go          # Sliding window + global aggregator
+│       ├── ring_buffer.go          # Sliding window + aggregator + лимиты cardinality/length
 │       ├── stoplist.go             # Стоп-лист + атомарная JSON-персистентность
 │       ├── antibot.go              # Token Bucket + LRU
 │       ├── *_test.go               # Unit-тесты
 │       └── *_bench_test.go         # Бенчмарки
+├── scripts/
+│   └── smoke.sh                    # Smoke: демо-продюсер, accepted/blocked, /api/v1/trending
 ├── monitoring/
 │   ├── prometheus.yml              # Конфиг Prometheus + rule_files
 │   ├── alerts.yml                  # 6 алертов (down, latency, 5xx, cache, lag, anti-bot)
@@ -197,7 +238,7 @@ trending-topk/
 ├── docker-compose.yml              # Kafka KRaft + app + Prometheus + Grafana
 ├── .golangci.yml                   # Конфиг golangci-lint v2
 ├── Makefile                        # build, test, lint, docker-up, demo, loadtest...
-├── .github/workflows/ci.yml        # CI: format + build + vet + lint + test -race
+├── .github/workflows/ci.yml        # CI: fmt/build/vet/lint/race + compose integration/smoke
 ├── go.mod
 └── README.md
 ```
@@ -283,6 +324,18 @@ flowchart LR
 
 ## 🔌 API
 
+Общие правила:
+
+- Каждый ответ содержит заголовок `X-Request-ID`: валидный входящий (1..64 символа `[A-Za-z0-9._:-]`)
+  переиспользуется, иначе генерируется сервером. ID пишется в JSON access-лог и в тело ошибки.
+- Ошибки возвращаются единым JSON: `{"error":"...","request_id":"..."}`.
+- Включён CORS (`CORS_ALLOWED_ORIGIN`, по умолчанию `*`): для запросов с `Origin` выставляются
+  `Access-Control-Allow-Origin` и `Access-Control-Expose-Headers: X-Request-ID`; preflight `OPTIONS`
+  отвечает `204`, для неразрешённого origin — `403`. Пустое значение отключает CORS.
+- Машиночитаемая спецификация: `GET /openapi.yaml` (OpenAPI 3.1.0).
+- Доступ к pprof (`/debug/pprof/*`) появляется только при `ENABLE_PPROF=true` и защищён write-токеном,
+  если он задан.
+
 ### `GET /api/v1/trending?limit=N`
 
 Возвращает топ-N популярных запросов за последние 5 минут.
@@ -327,18 +380,18 @@ curl -i "http://localhost:8080/api/v1/trending?limit=abc"
 # HTTP/1.1 400 Bad Request
 # Content-Type: application/json
 #
-# {"error":"Invalid limit parameter"}
+# {"error":"Invalid limit parameter","request_id":"6f4a68da27b5bc46d829b49e3ad6ff4e"}
 ```
-
-Все ошибки API возвращаются в едином JSON-формате `{"error":"..."}`.
 
 ### `/api/v1/stoplist/` и `/api/v1/stoplist`
 
 CRUD стоп-листа. Оба варианта пути — со слешем на конце и без — работают одинаково.
 
-Если задан `API_TOKEN`, методы `POST` и `DELETE` требуют заголовок `Authorization: Bearer <token>`;
-`GET` остаётся публичным. При отсутствии или неверном токене возвращается `401` с JSON-ошибкой.
-Тело `POST`/`DELETE` ограничено 4096 байтами.
+Если задан `API_TOKEN` (или `API_TOKEN_PREVIOUS`), методы `POST` и `DELETE` требуют
+`Authorization: Bearer <token>` одного из write-токенов. `GET` остаётся публичным, пока не задан
+`API_READ_TOKEN`/`API_READ_TOKEN_PREVIOUS`: тогда для чтения нужен read- или write-токен. При отсутствии
+или неверном токене возвращается `401` с `WWW-Authenticate: Bearer` и JSON-ошибкой. Тело `POST`/`DELETE`
+ограничено 4096 байтами (`413` при превышении).
 
 #### `GET /api/v1/stoplist/`
 
@@ -408,11 +461,12 @@ curl -X DELETE http://localhost:8080/api/v1/stoplist/ \
 
 | Метод | Код | Когда |
 |-------|-----|-------|
-| `GET` | `200` | всегда |
+| `GET` | `200` | слово(а) доступны (публично или с валидным read/write-токеном) |
 | `POST` | `201` | слово добавлено |
 | `DELETE` | `200` | слово удалено (идемпотентно) |
+| `GET` | `401` | задан read-токен, а Bearer отсутствует/неверен |
 | `POST` / `DELETE` | `400` | пустое слово или невалидный JSON |
-| `POST` / `DELETE` | `401` | `API_TOKEN` задан, а Bearer-токен отсутствует или неверен |
+| `POST` / `DELETE` | `401` | настроен write-токен (или только read-токен), а Bearer write-токена отсутствует/неверен |
 | `POST` / `DELETE` | `413` | тело запроса больше 4096 байт |
 
 Слова тримятся по краям; повторные `POST`/`DELETE` не возвращают ошибку. Если задан `STORAGE_STOPLIST_FILE`,
@@ -440,6 +494,16 @@ Prometheus-метрики сервиса.
 curl http://localhost:8080/metrics | grep trending_
 ```
 
+### `GET /openapi.yaml`
+
+Встроенная OpenAPI 3.1.0 спецификация (`internal/api/openapi.yaml`) с `Content-Type: application/yaml`.
+
+### `GET /debug/pprof/*` (опционально)
+
+Включается `ENABLE_PPROF=true`. Доступны стандартные профили `goroutine`, `heap`, `allocs`, `threadcreate`,
+`block`, `mutex`, `cpu` (`/debug/pprof/profile?seconds=N`) и `trace`. При заданном `API_TOKEN` требуется
+write-Bearer-токен. `runtime.SetMutexProfileFraction(5)` и `SetBlockProfileRate(1)` включаются только вместе с pprof.
+
 ---
 
 ## 🎭 Бизнес-логика
@@ -462,7 +526,11 @@ SearchEvent → IsBlocked(query)?
 - Применяется ко всем входящим событиям, а не только к API
 - При `STORAGE_STOPLIST_FILE` список загружается при старте, а изменения пишутся атомарно (`temp + fsync + rename`)
   без блокировки `IsBlocked` на время диска
-- Изменения через API защищены общим Bearer-токеном, если задан `API_TOKEN`
+- Изменения через API защищены Bearer-токеном, если задан `API_TOKEN`; поддержана ротация (`API_TOKEN_PREVIOUS`)
+  и read-only роль (`API_READ_TOKEN`/`API_READ_TOKEN_PREVIOUS`) для чтения
+- Ограничения хранилища: `query` длиннее `STORAGE_MAX_QUERY_LENGTH` отбрасывается (`query_too_long`) ещё до
+  анти-бота и LRU; новые уникальные `query` сверх `STORAGE_MAX_UNIQUE_QUERIES` в окне отбрасываются
+  (`cardinality_exceeded`) — это ограничивает память и кардинальность под вредоносным потоком
 
 ### 2. Анти-бот (Anti-Bot)
 
@@ -504,7 +572,7 @@ SearchEvent → IsBlocked(query)?
 
 1. **«Топ за последние 5 минут» + out-of-order события**
     - **Проблема:** Kafka не гарантирует порядок между партициями, а сетевые задержки могут приносить «старые» события
-    - **Решение:** Храним `currentSecond` и корректно обрабатываем события из прошлого (в пределах окна) и отбрасываем
+    - **Решение:** Храним `currentBucket` и корректно обрабатываем события из прошлого (в пределах окна) и отбрасываем
       слишком старые. `timestamp` из будущего (> 60 с) клампится к текущему времени в consumer'е, а скачок больше
       размера окна в `storage.Add` сбрасывает окно целиком (O(1) вместо цикла по секундам под мьютексом)
 
@@ -525,10 +593,8 @@ SearchEvent → IsBlocked(query)?
 
 ## ⚡ Производительность
 
-Измерения проводились на **Intel Core i5-9300HF @ 2.40GHz** через `go test -bench`.
-
-> Это микробенчмарки ядра, а не нагрузочный тест end-to-end. Целевой **p99 < 5 ms** — требование ТЗ;
-> под конкурентной нагрузкой он не измерялся (для этого нужны k6/vegeta + pprof).
+Измерения проводились на **Intel Core i5-9300HF @ 2.40GHz** через `go test -bench` и нагрузочный тест против
+Docker-стека.
 
 ### Unit Benchmarks
 
@@ -536,63 +602,111 @@ SearchEvent → IsBlocked(query)?
 
 | Benchmark                           | ns/op   | ops/sec  | Allocations      |
 |-------------------------------------|---------|----------|------------------|
-| `Add (single)`                      | 436     | 2.3M     | 1 alloc, 24 B    |
-| `Add (parallel, 8 cores)`           | 661     | **1.5M** | 3 allocs, 50 B   |
-| `GetTop Cached (parallel, 8 cores)` | **104** | **9.6M** | 1 alloc, 160 B   |
-| `GetTop Rebuild`                    | 400,000 | 2.5K     | 10 allocs, 79 KB |
+| `Add (single)`                      | 443     | 2.3M     | 1 alloc, 24 B    |
+| `Add (parallel, 8 cores)`           | 751     | **1.3M** | 3 allocs, 50 B   |
+| `GetTop Cached (parallel, 8 cores)` | **122** | **8.2M** | 1 alloc, 160 B   |
+| `GetTop Cached (single)`            | 244     | 4.1M     | 1 alloc, 160 B   |
+| `GetTop Rebuild`                    | 478,000 | 2.1K     | 11 allocs, 80 KB |
 
 #### AntiBot (Token Bucket + LRU)
 
-| Benchmark                   | ns/op | ops/sec |
-|-----------------------------|-------|---------|
-| `Allow (first request)`     | 1,599 | 625K    |
-| `Allow (cached hit)`        | 288   | 3.5M    |
-| `Allow (blocked)`           | 286   | 3.5M    |
-| `Allow (parallel, 8 cores)` | 564   | 1.8M    |
+| Benchmark                   | ns/op  | ops/sec |
+|-----------------------------|--------|---------|
+| `Allow (first request)`     | 1,889  | 530K    |
+| `Allow (cached hit)`        | 288    | 3.5M    |
+| `Allow (blocked)`           | 293    | 3.4M    |
+| `Allow (parallel, 8 cores)` | 635    | 1.6M    |
 
 #### StopList
 
 | Benchmark                       | ns/op | ops/sec |
 |---------------------------------|-------|---------|
-| `IsBlocked (hit)`               | 36    | 27.8M   |
-| `IsBlocked (miss)`              | 37    | 27.0M   |
-| `IsBlocked (parallel, 8 cores)` | 80    | 12.5M   |
+| `IsBlocked (hit)`               | 35.9  | 27.8M   |
+| `IsBlocked (miss)`              | 38.7  | 25.9M   |
+| `IsBlocked (parallel, 8 cores)` | 81.8  | 12.2M   |
+
+#### Consumer `handleMessage` (JSON + валидация + dedup LRU + storage)
+
+| Benchmark                                  | ns/op | ops/sec | Allocations    |
+|--------------------------------------------|-------|---------|----------------|
+| `BenchmarkHandleMessage_DedupUnique`       | 4,071 | 246K    | 8 allocs, 444 B |
+| `BenchmarkHandleMessage_DedupDuplicate`    | 2,885 | 347K    | 7 allocs, 320 B |
+
+Дубликаты дешевле: после JSON-декодирования и проверки `event_id` LRU-hit не доходит до `storage.Add` и
+инкрементирует `dedup_cache_hits_total`; уникальные события проходят полный путь miss + вставка + `Add`.
 
 ### Ключевые выводы
 
-1. **Чтение (`GetTop`) масштабируется линейно** по количеству ядер благодаря `sync.RWMutex`. Это критично для сценария
+1. **Чтение (`GetTop`) масштабируется по ядрам** благодаря `sync.RWMutex` и кэшу. Это критично для сценария
    «чтений в 50 раз больше записей».
 2. **Запись (`Add`) не масштабируется** — bottleneck в глобальном `sync.Mutex`. Это компромисс ради простоты
-   инкрементального агрегатора. 1.5M ops/sec на одном инстансе — избыточно для большинства сценариев (Kafka consumer
+   инкрементального агрегатора. 1.3M ops/sec на 8 ядрах — избыточно для большинства сценариев (Kafka consumer
    обычно работает в 1 горутину на партицию).
 3. **StopList практически бесплатный** — 36ns/op, что на порядок быстрее самой операции `Add`.
-4. **`rebuildCache` тяжёлый (400μs), но редкий** — благодаря cacheTTL 500ms он происходит максимум 2 раза в секунду на
-   инстанс, не влияя на общую латенсию.
+4. **`rebuildCache` тяжёлый (~478μs), но редкий** — благодаря cacheTTL 500ms он происходит максимум 2 раза в секунду
+   на инстанс, не влияя на общую латенсию.
+
+### Нагрузочный тест и pprof
+
+Замер против compose-стека (`cmd/loadtest`, 8 секунд, concurrency=100, `ENABLE_PPROF=true`, `LOG_LEVEL=info`):
+
+| Метрика | Значение |
+|---------|----------|
+| Запросов / RPS | 147 690 / ~18 452 req/s |
+| Ошибки | 0 (100% `200`) |
+| Latency | p50 4.64ms, p95 11.24ms, p99 15.24ms, max 35.73ms |
+
+Во время прогона снимался CPU-профиль 8 секунд:
+`curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/debug/pprof/profile?seconds=8" -o cpu.pprof`.
+
+**Что показал pprof:**
+
+- **CPU:** ~27.8% сэмплов — `linux.Syscall6` (сетевые syscall'ы и запись ответов), ~32% cum у
+  `RequestLogger`/`log/slog` (`main.run.RequestLogger.func7.1`). На горячем пути приложения заметны также
+  `encoding/json` (сериализация ответа/декодирование) и аллокации `runtime.mallocgc`.
+- **Mutex/block contention:** верхняя запись mutex-профиля — `sync.Mutex` внутри `log/slog.(*commonHandler).handle`
+  из `RequestLogger`: синхронная JSON-запись access-лога на каждый запрос сериализует горутины под высоким RPS.
+  Блокировки `storage`/`GetTop` в топ не попали — single-flight кэш и `RWMutex` работают как задумано.
+  В block-профиле — штатные ожидания (`select` в TTL-LRU, Kafka consumer heartbeat/fetch).
+- **Вывод:** приложение упирается не в агрегатор, а в сетевой I/O и синхронный access-лог. В `RequestLogger`
+  добавлена проверка `logger.Enabled` до сборки атрибутов, а служебные пути логируются на `debug`. Для максимума
+  throughput под нагрузкой используйте `LOG_LEVEL=warn` (access-логи отключаются без аллокаций) либо асинхронный
+  логгер/сэмплирование; pprof-эндпоинты оставляйте включёнными только на время отладки.
+
+> Цифры зависят от CPU/ресурсов контейнера и включённого профилирования; замеры выше — не SLA, а ориентир для
+> сравнения изменений.
 
 ---
 
 ## 📊 Мониторинг
 
-Сервис экспортирует **11 метрик Prometheus**, сгруппированных по назначению.
+Сервис экспортирует **18 метрик Prometheus**, сгруппированных по назначению.
 
 ### Business-метрики
 
-- `trending_events_processed_total{status}` — статусы
-  обработки: `accepted`, `duplicate`, `blocked_stoplist`, `blocked_antibot`, `outdated`, `invalid_query`, `invalid_json`
+- `trending_events_processed_total{status}` — статусы обработки: `accepted`, `duplicate`,
+  `blocked_stoplist`, `blocked_antibot`, `outdated`, `invalid_query`, `invalid_json`,
+  `query_too_long` (длиннее `STORAGE_MAX_QUERY_LENGTH`), `cardinality_exceeded` (лимит уникальных query в окне)
 - `trending_antibot_blocked_total` — счётчик отфильтрованных анти-ботом запросов
+- `trending_dedup_cache_hits_total` / `trending_dedup_cache_misses_total` — попадания/промахи LRU дедупликации
 
 ### Performance-метрики
 
 - `trending_api_request_duration_seconds{method,path,status}` — гистограмма латенсии API (бакеты от 500мкс)
 - `trending_api_requests_total{method,path,status}` — общее количество HTTP-запросов
+- `trending_api_in_flight_requests` — gauge одновременно обрабатываемых HTTP-запросов (конкурентность)
 - `trending_consumer_processing_duration_seconds` — время обработки одного Kafka-сообщения
 - `trending_kafka_message_lag_seconds` — отставание от реального времени
 - `trending_cache_rebuild_duration_seconds` — время самой тяжёлой операции
 
 ### Resource-метрики
 
-- `trending_storage_unique_queries` — уникальных запросов в окне
+- `trending_storage_window_seconds` — настроенный размер окна в секундах
+- `trending_storage_buckets` — число бакетов окна
+- `trending_storage_max_unique_queries` — лимит уникальных query
+- `trending_storage_unique_queries` — уникальных запросов в окне (насыщение лимита)
 - `trending_storage_total_events` — суммарное количество событий в окне
+- `trending_dedup_cache_size` — текущий размер LRU событий (`event_id`)
 - `trending_antibot_cache_size` — размер LRU-кэша анти-бота
 - `trending_stoplist_size` — размер стоп-листа
 
@@ -607,8 +721,15 @@ sum by (status) (rate(trending_events_processed_total[1m]))
 # p99 латентности API за 5 минут
 histogram_quantile(0.99, sum by (le) (rate(trending_api_request_duration_seconds_bucket[5m])))
 
-# Сколько событий сейчас в окне
-trending_storage_total_events
+# Доля попаданий дедупликации
+rate(trending_dedup_cache_hits_total[5m]) /
+  (rate(trending_dedup_cache_hits_total[5m]) + rate(trending_dedup_cache_misses_total[5m]))
+
+# Текущая конкурентность HTTP
+trending_api_in_flight_requests
+
+# Насыщение окна уникальными запросами (0..1)
+trending_storage_unique_queries / trending_storage_max_unique_queries
 ```
 
 ### Готовый Grafana-дашборд
@@ -624,6 +745,18 @@ Docker-compose автоматически поднимает Grafana с provisio
 - Anti-Bot Cache Size & Stop List Size
 
 Скриншот дашборда — в [начале README](#trending-topk).
+
+### Структурированные логи, трассировка и pprof
+
+- **Логи:** `slog` JSON в stdout (`LOG_LEVEL`), поля access-лога: `request_id`, `method`, `path`, `route`, `status`,
+  `duration_ms`, `bytes`; ошибки consumer/storage и recovery паники (со стеком) — структурированными записями.
+  `X-Request-ID` принимается от клиента (если валиден) или генерируется и возвращается в ответе и в JSON ошибки.
+- **OpenTelemetry (опционально):** при заданном `OTEL_EXPORTER_OTLP_ENDPOINT` HTTP-сервер оборачивается в
+  `otelhttp`, трейсы экспортируются по OTLP/HTTP (`/v1/traces`, базовый endpoint дополняется автоматически) с
+  `ParentBased(TraceIDRatioBased(ratio))`; при graceful shutdown батчи досылаются. Пустой endpoint — полный no-op
+  (глобальный провайдер не меняется). Проброшенный `traceparent` работает и без экспорта.
+- **pprof:** `/debug/pprof/*` только при `ENABLE_PPROF=true`, под write-токеном при заданном `API_TOKEN`;
+  включены mutex/block профили. Профилирование под нагрузкой и выводы — в разделе «Производительность».
 
 ### Алерты Prometheus
 
@@ -710,9 +843,9 @@ make test-race
 # Подробный вывод
 go test ./... -v
 
-# Бенчмарки ядра (storage)
+# Бенчмарки storage и consumer (handleMessage с дедупликацией)
 make bench
-go test -bench=. -benchmem ./internal/storage/... -v
+go test -run='^$' -bench=. -benchmem ./internal/storage/... ./internal/consumer/... -v
 
 # Параллельные бенчмарки на разных CPU
 go test -bench=Parallel -benchmem -cpu=1,2,4,8 ./internal/storage/... -v
@@ -721,26 +854,44 @@ go test -bench=Parallel -benchmem -cpu=1,2,4,8 ./internal/storage/... -v
 make lint
 ```
 
-**84 теста (79 unit + 5 loadtest) + 13 бенчмарков. Покрытие:**
+**130 unit-тестов + 15 бенчмарков + compose-интеграционный тест (тег `integration`). Покрытие:**
 
 | Пакет | Тесты | Покрытие |
 |-------|------:|---------:|
-| `internal/storage` | 47 | 88.8% |
-| `internal/api` | 13 | 76.7% |
-| `internal/consumer` | 15 | 96.2% |
-| `internal/config` | 4 | 100.0% |
+| `internal/storage` | 52 | 91.1% |
+| `internal/api` | 28 | 94.6% |
+| `internal/consumer` | 16 | 96.5% |
+| `internal/config` | 6 | 98.9% |
+| `internal/observability` | 8 | 93.9% |
+| `cmd/server` | 8 | 79.0% |
+| `cmd/producer` | 7 | 49.2% |
 | `cmd/loadtest` | 5 | ~70% |
 
-- `storage`: StopList (включая персистентность, конкурентную запись и битый файл), AntiBot (пустой `user_id`,
-  конкурентное создание корзины) и RingBuffer (граница окна, скачок timestamp, single-flight кэш, пустой результат,
-  кастомный размер бакета)
-- `api`: trending (валидация `limit`, cap 100, сортировка, JSON-ошибки), `/health`, stoplist CRUD (со слешем и без),
-  сортировка слов, Bearer-авторизация, лимит тела 4KB, `invalid_query`/JSON-ошибки
+- `storage`: StopList (персистентность, конкурентная запись, битый файл, ошибки загрузки/записи с сохранением
+  in-memory состояния), AntiBot (пустой `user_id`, конкурентное создание корзины), RingBuffer (граница окна, скачок
+  timestamp, single-flight кэш, пустой результат, кастомный бакет, лимиты длины query и уникальных ключей,
+  window-метрики)
+- `api`: trending (валидация `limit`, cap 100, сортировка, JSON-ошибки), `/health`, `/openapi.yaml`, `/metrics`,
+  stoplist CRUD (со слешем и без), сортировка слов, Bearer-авторизация, ротация write/read-токенов, read-only роль и
+  fail-closed, лимит тела 4KB для POST/DELETE (`413`), `invalid_query`/JSON-ошибки, `X-Request-ID`
+  (валидный/невалидный/сгенерированный), JSON access-логи, recoverer с JSON `500` и стеком, CORS (wildcard, точные
+  origin, preflight, отключение), метрики middleware (исключение служебных путей, `unmatched`, in-flight gauge),
+  pprof с авторизацией и без
 - `consumer`: валидация и нормализация событий (пустой `query`, `timestamp ≤ 0`, клампинг будущего timestamp),
-  дедупликация `event_id` и вытеснение LRU, тестируемый цикл `Start` через fake reader
-- `config`: значения по умолчанию, env-переопределения, fallback битых значений и семантическая валидация
+  дедупликация `event_id`, вытеснение LRU и метрики dedup, тестируемый цикл `Start` через fake reader; бенчмарки
+  `HandleMessage` unique/duplicate
+- `config`: значения по умолчанию, env-переопределения (включая `KAFKA_BROKERS=a:9092,b:9092`, токены, OTel),
+  fallback битых значений и семантическая валидация (брокеры, лимиты, OTLP endpoint, sample ratio)
+- `observability`: JSON-логгер и уровни, парсинг/нормализация OTLP endpoint, no-op без endpoint, реальный экспорт
+  спанов в тестовый OTLP-сервер и shutdown
+- `server`: graceful shutdown по сигналу, ошибка listener/`Serve`, ошибка валидации конфига до запуска ресурсов,
+  ошибка setup tracing, неожиданная ошибка consumer, ошибка `Stop()`, полная обвязка (CORS, read/write-токены и
+  ротация, pprof, request ID, трассировка)
+- `producer`: структура батчей/сценариев, ожидания 9 accepted / 6 blocked_antibot, уникальность `event_id`,
+  батчевая запись одним вызовом и проброс ошибок
 - `loadtest`: валидация флагов, перцентили, успешный/ошибочный сценарии, ограничение RPS
-- CI (GitHub Actions): `gofmt`, `go build`, `go vet`, `golangci-lint` v2.16.0 и `go test -race -cover` на каждый push и PR
+- CI (GitHub Actions): `gofmt`, `go build`, `go vet`, `golangci-lint` v2.16.0 и `go test -race -cover` на каждый
+  push/PR + отдельный job с Docker Compose, интеграционным тестом Kafka и smoke-проверкой
 
 ### Нагрузочный тест
 
@@ -760,15 +911,26 @@ go run ./cmd/loadtest \
 `-max-error-rate` завершается с ненулевым кодом. Для полноценного soak/стресс-теста с Kafka-потоком и pprof
 генератор можно запускать против Docker-стека.
 
-### E2E-проверка
+### E2E-проверка и smoke
 
 ```bash
+# 1. Поднять стек
 docker compose up -d --build
-docker compose --profile demo run --rm producer
-curl -s "http://localhost:8080/api/v1/trending?limit=5"
-curl -s http://localhost:8080/metrics | grep trending_
 
-# Стоп-лист и его персистентность
+# 2. Интеграционный тест Kafka -> consumer -> storage -> API (build-тег integration)
+make test-integration
+# внутри: 5 событий + дубль event_id в Kafka, ожидание query в /api/v1/trending и рост dedup duplicate
+
+# 3. Smoke демо-продюсера и метрик (ожидает +9 accepted, +6 blocked_antibot и 200 от API)
+make smoke
+
+# 4. Ручные проверки API/pprof/OpenAPI/CORS
+curl -s "http://localhost:8080/api/v1/trending?limit=5"
+curl -s http://localhost:8080/openapi.yaml | head
+curl -s http://localhost:8080/metrics | grep -E 'trending_(events_processed|dedup|storage|antibot)'
+curl -s -i "http://localhost:8080/api/v1/trending?limit=1" -H 'Origin: http://localhost:3000' | grep -i x-request-id
+
+# Стоп-лист, авторизация и персистентность
 curl -s -X POST http://localhost:8080/api/v1/stoplist/ \
   -H "Content-Type: application/json" -d '{"word":"spam"}'
 docker compose restart app
@@ -778,8 +940,10 @@ curl -s http://localhost:8080/api/v1/stoplist/
 curl -s http://localhost:9090/api/v1/rules | head
 ```
 
-Ожидаемо: непустой топ, `accepted + blocked_antibot + ...` равно числу отправленных событий, Prometheus target
-`app:8080` — `up`, правила алертов загружены, дашборд Grafana заполнен, `spam` остаётся в стоп-листе после рестарта.
+Ожидаемо: топ непустой, после демо-продюсера `accepted` вырос на 9, `blocked_antibot` — на 6, дубль `event_id`
+учтён в `duplicate` и `dedup_cache_hits_total`; Prometheus target `app:8080` — `up`, правила алертов загружены,
+дашборд Grafana заполнен, `spam` остаётся в стоп-листе после рестарта. Скрипт `scripts/smoke.sh` завершается кодом
+`1` с диагностикой в stderr, если прирост метрик или ответ API не совпал с ожиданием.
 
 ---
 
@@ -792,12 +956,13 @@ curl -s http://localhost:9090/api/v1/rules | head
 | Состояние только в памяти | инстанс нельзя масштабировать горизонтально без партиционирования | шардирование по `query` + merge топов (см. раздел «Масштабирование») |
 | Окно и бакет меняются только через env + рестарт | нельзя динамически изменить окно без потери состояния | перезапуск с новым конфигом или версионирование снапшотов |
 | Стоп-лист персистится в один локальный JSON-файл | нет истории изменений и согласованности между репликами | БД/etcd с версионированием, audit log и доставкой на все шарды |
-| Один общий Bearer-токен для записи стоп-листа | нет ролей, аудита и ротации ключей | OAuth2/mTLS + RBAC и аудит-лог |
+| Bearer-токены стоп-листа (write/read + ротация `*_PREVIOUS`) | нет полноценных ролей, per-user токенов и аудита | OAuth2/mTLS + RBAC, per-token scopes и аудит-лог |
 | Дедупликация `event_id` ограничена LRU в памяти | после рестарта или вытеснения из LRU повтор может пройти | идемпотентное хранилище / compacted topic / окно по времени |
 | Анти-бот локальный для инстанса | при шардировании кросс-запросные лимиты не общие | шардирование по `query` сохраняет лимит пары; для общих лимитов — Redis |
-| Нагрузочный тест покрывает HTTP API | нет длительного soak-теста с Kafka-потоком | k6 + pprof, длительный прогон с реальным потоком и SLO-бюджетами |
+| Нагрузочный тест покрывает HTTP API; pprof снят под краткой нагрузкой | нет длительного soak-теста с Kafka-потоком, access-лог на info синхронный (см. pprof) | k6 + асинхронный логгер, длительный прогон с реальным потоком и SLO-бюджетами |
 | Алерты без Alertmanager | нет уведомлений, только UI Prometheus | Alertmanager + маршруты в Telegram/Slack/PagerDuty |
 | Один инстанс | нет HA и zero-downtime обновлений | несколько шардов, stateful ownership, warmup и PDB |
 
 **Куда развивать:** шардированный кластер с merge-слоем, persistence истории/снапшотов, query velocity limit,
-Helm-чарт, OpenTelemetry-трейсинг, Alertmanager и интеграция с CI/CD для нагрузочных прогонов.
+Helm-чарт, Alertmanager и интеграция с CI/CD для нагрузочных прогонов. Структурированные JSON-логи, request ID,
+опциональный OpenTelemetry, pprof и OpenAPI уже добавлены (см. разделы выше).
