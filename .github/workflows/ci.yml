@@ -47,8 +47,21 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Start Kafka and app
-        run: docker compose up -d --build kafka kafka-init app
+      - name: Validate compose config
+        run: docker compose config --quiet
+
+      - name: Build app Docker image
+        run: docker compose build app
+
+      - name: Check Prometheus alert rules
+        run: |
+          docker run --rm --entrypoint /bin/promtool \
+            -v "$PWD/monitoring/alerts.yml:/alerts.yml:ro" \
+            prom/prometheus:v3.13.2@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69 \
+            check rules /alerts.yml
+
+      - name: Start Kafka, Redis and app
+        run: docker compose up -d kafka kafka-init redis app
 
       - name: Wait for API health
         run: |
@@ -74,6 +87,18 @@ jobs:
           API_URL: http://localhost:8080
           KAFKA_BROKERS: localhost:9092
           KAFKA_TOPIC: search_events
+
+      - name: Verify shared Redis state
+        run: |
+          test -n "$(docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:antibot:*')"
+
+      - name: Load test smoke (3s)
+        run: >
+          go run ./cmd/loadtest
+          -url "http://localhost:8080/api/v1/trending?limit=10"
+          -duration 3s
+          -concurrency 20
+          -max-error-rate 0.01
 
       - name: Show compose logs on failure
         if: failure()

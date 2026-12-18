@@ -41,6 +41,19 @@ services:
         --partitions 1 --replication-factor 1
     restart: "no"
 
+  redis:
+    image: redis:7-alpine@sha256:7b1753b4c5ad8458906c272a8132b8c15f5557b000379eb115fb239706a384b7
+    container_name: wb_redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
   app:
     build:
       context: .
@@ -58,12 +71,23 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       ENABLE_PPROF: ${ENABLE_PPROF:-false}
       KAFKA_BROKERS: kafka:29092
-      KAFKA_TOPIC: search_events
-      KAFKA_GROUP_ID: trending_service
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-trending_service}
       CONSUMER_DEDUP_CACHE_SIZE: ${CONSUMER_DEDUP_CACHE_SIZE:-100000}
+      STORAGE_WINDOW_SIZE: ${STORAGE_WINDOW_SIZE:-5m}
+      STORAGE_BUCKET_SIZE: ${STORAGE_BUCKET_SIZE:-1s}
+      STORAGE_CACHE_TTL: ${STORAGE_CACHE_TTL:-500ms}
       STORAGE_MAX_QUERY_LENGTH: ${STORAGE_MAX_QUERY_LENGTH:-256}
       STORAGE_MAX_UNIQUE_QUERIES: ${STORAGE_MAX_UNIQUE_QUERIES:-100000}
-      STORAGE_STOPLIST_FILE: /data/stoplist.json
+      STORAGE_SHARDS: ${STORAGE_SHARDS:-4}
+      STORAGE_STOPLIST_FILE: ${STORAGE_STOPLIST_FILE:-/data/stoplist.json}
+      ANTIBOT_CACHE_SIZE: ${ANTIBOT_CACHE_SIZE:-100000}
+      ANTIBOT_MAX_TOKENS: ${ANTIBOT_MAX_TOKENS:-3}
+      ANTIBOT_REFILL_INTERVAL: ${ANTIBOT_REFILL_INTERVAL:-2s}
+      ANTIBOT_TTL: ${ANTIBOT_TTL:-5m}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-trending-topk}
+      REDIS_STOPLIST_SYNC_INTERVAL: ${REDIS_STOPLIST_SYNC_INTERVAL:-1s}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-trending-topk}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_TRACES_SAMPLE_RATIO: ${OTEL_TRACES_SAMPLE_RATIO:-1}
@@ -74,6 +98,8 @@ services:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   producer:
@@ -84,7 +110,9 @@ services:
     entrypoint: ["/usr/local/bin/producer"]
     environment:
       KAFKA_BROKERS: kafka:29092
-      KAFKA_TOPIC: search_events
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
+      ANTIBOT_MAX_TOKENS: ${ANTIBOT_MAX_TOKENS:-3}
+      ANTIBOT_REFILL_INTERVAL: ${ANTIBOT_REFILL_INTERVAL:-2s}
     depends_on:
       kafka:
         condition: service_healthy
@@ -139,3 +167,4 @@ volumes:
   prometheus_data:
   grafana_data:
   stoplist_data:
+  redis_data:
