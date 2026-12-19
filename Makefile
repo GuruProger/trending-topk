@@ -5,19 +5,23 @@ GOLANGCI_LINT_VERSION ?= v2.16.0
 LOADTEST_URL ?= http://localhost:8080/api/v1/trending?limit=10
 LOADTEST_DURATION ?= 30s
 LOADTEST_CONCURRENCY ?= 50
+LOADGEN_DURATION ?= 30s
+LOADGEN_RATE ?= 500
+LOADGEN_TOPIC ?= search_events
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build run producer test test-race bench test-fuzz lint fmt fmt-check ci docker-up docker-down demo loadtest test-integration smoke clean
+.PHONY: help build run producer test test-race bench test-fuzz lint fmt fmt-check ci docker-up docker-down demo loadgen loadtest test-integration smoke clean
 
 help: ## Показать доступные команды
 	@awk 'BEGIN {FS = ":.*## "}; /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-build: ## Собрать бинарники server, producer и loadtest в bin/
+build: ## Собрать бинарники server, producer, loadtest и loadgen в bin/
 	@mkdir -p bin
 	$(GO) build -o bin/server ./cmd/server
 	$(GO) build -o bin/producer ./cmd/producer
 	$(GO) build -o bin/loadtest ./cmd/loadtest
+	$(GO) build -o bin/loadgen ./cmd/loadgen
 
 run: ## Запустить сервер локально
 	$(GO) run ./cmd/server
@@ -62,6 +66,13 @@ docker-down: ## Остановить Docker-стек
 
 demo: ## Отправить демо-события в Kafka
 	docker compose --profile demo run --rm producer
+
+loadgen: ## Нагрузочный генератор событий в Kafka (rate/duplicates/poison)
+	$(GO) run ./cmd/loadgen \
+		-brokers "$${KAFKA_BROKERS:-localhost:9092}" \
+		-topic "$(LOADGEN_TOPIC)" \
+		-duration "$(LOADGEN_DURATION)" \
+		-rate "$(LOADGEN_RATE)"
 
 loadtest: ## Нагрузочный тест API
 	$(GO) run ./cmd/loadtest \
