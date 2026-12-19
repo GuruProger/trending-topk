@@ -367,3 +367,50 @@ var KafkaPartitionLagErrorsTotal = promauto.NewCounter(
 		Help:      "Total number of errors while querying exact per-partition lag from Kafka",
 	},
 )
+
+// WindowSnapshotDuration измеряет время снятия и сохранения снапшота окна.
+var WindowSnapshotDuration = promauto.NewHistogram(
+	prometheus.HistogramOpts{
+		Namespace: "trending",
+		Name:      "window_snapshot_duration_seconds",
+		Help:      "Duration of taking and saving a sliding-window snapshot",
+		Buckets:   []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
+	},
+)
+
+// WindowSnapshotTotal считает результаты попыток снапшота/восстановления окна.
+var WindowSnapshotTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "window_snapshot_total",
+		Help:      "Total number of window snapshot operations by result (saved, restored, empty, stale, error)",
+	},
+	[]string{"result"},
+)
+
+// WindowSnapshotRestoredQueries — число query, восстановленных из снапшота при старте.
+var WindowSnapshotRestoredQueries = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "window_snapshot_restored_queries",
+		Help:      "Number of unique queries restored from the last window snapshot",
+	},
+)
+
+// WindowSnapshotLastSuccessTimestamp — unix-время последнего успешного снапшота.
+var WindowSnapshotLastSuccessTimestamp = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "window_snapshot_last_success_timestamp_seconds",
+		Help:      "Unix timestamp of the last successful window snapshot save",
+	},
+)
+
+// WindowSnapshotSizeBytes — размер последнего сохранённого снапшота в байтах.
+var WindowSnapshotSizeBytes = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "window_snapshot_size_bytes",
+		Help:      "Size in bytes of the last serialized window snapshot",
+	},
+)

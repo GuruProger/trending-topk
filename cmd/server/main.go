@@ -35,6 +35,8 @@ const (
 	consumerStopTimeout     = 2 * time.Second
 	tracingShutdownTimeout  = 5 * time.Second
 	redisPingTimeout        = 3 * time.Second
+	snapshotRestoreTimeout  = 3 * time.Second
+	snapshotFinalTimeout    = 2 * time.Second
 )
 
 // consumerRunner абстрагирует Kafka consumer для тестирования жизненного цикла сервера.
@@ -140,6 +142,59 @@ func buildStorage(cfg *config.Config, logger *slog.Logger) (storage.TrendingStor
 	return store, cleanup, nil
 }
 
+// setupWindowSnapshot включает периодические снапшоты окна в Redis и прогрев
+// состояния на старте (если задан REDIS_URL и STORAGE_SNAPSHOT_INTERVAL > 0).
+// Возвращает функцию остановки: она дожидается фоновой горутины, делает
+// финальный снапшот и закрывает Redis-клиент.
+func setupWindowSnapshot(ctx context.Context, cfg *config.Config, store storage.TrendingStorage, logger *slog.Logger) func() {
+	noop := func() {}
+	if cfg.Storage.RedisURL == "" || cfg.Storage.SnapshotInterval <= 0 {
+		return noop
+	}
+	redisOpts, err := redis.ParseURL(cfg.Storage.RedisURL)
+	if err != nil {
+		logger.Error("не удалось разобрать REDIS_URL для снапшотов окна", "error", err)
+		return noop
+	}
+	client := redis.NewClient(redisOpts)
+	snapStore := storage.NewRedisSnapshotStore(client, cfg.Storage.RedisKeyPrefix, cfg.Storage.ReplicaID, cfg.Storage.SnapshotTTL)
+	manager := storage.NewWindowSnapshotManager(store, snapStore, cfg.Storage.SnapshotInterval, logger)
+
+	restoreCtx, cancelRestore := context.WithTimeout(ctx, snapshotRestoreTimeout)
+	restored, err := manager.Restore(restoreCtx)
+	cancelRestore()
+	if err != nil {
+		logger.Warn("не удалось восстановить окно из снапшота (fail-open)",
+			"key", snapStore.Key(), "error", err)
+	} else if restored > 0 {
+		logger.Info("окно прогрето из снапшота",
+			"key", snapStore.Key(), "queries", restored)
+	}
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		manager.Run(runCtx)
+	}()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancelRun()
+			<-done
+			finalCtx, cancelFinal := context.WithTimeout(context.Background(), snapshotFinalTimeout)
+			defer cancelFinal()
+			if err := manager.Snapshot(finalCtx); err != nil {
+				logger.Warn("не удалось сохранить финальный снапшот окна (fail-open)", "error", err)
+			}
+			if err := client.Close(); err != nil {
+				logger.Error("ошибка закрытия Redis-клиента снапшотов", "error", err)
+			}
+		})
+	}
+}
+
 // buildConsumerOptions настраивает dedup (локальный LRU или Redis при REDIS_URL)
 // и DLQ publisher (если KAFKA_DLQ_TOPIC не пуст). KafkaConsumer.Stop закрывает
 // принадлежащие ему Redis-клиент и DLQ writer.
@@ -227,6 +282,11 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 	if cleanupStorage != nil {
 		defer cleanupStorage()
 	}
+
+	// Восстановление окна из последнего снапшота до старта consumer'а и
+	// периодическое сохранение состояния (fail-open при ошибках Redis).
+	stopWindowSnapshot := setupWindowSnapshot(ctx, cfg, store, logger)
+	defer stopWindowSnapshot()
 
 	// Настройка HTTP роутера
 	r := chi.NewRouter()

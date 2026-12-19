@@ -94,6 +94,9 @@ func testConfig(t *testing.T) *config.Config {
 			Shards:                    1,
 			RedisKeyPrefix:            "trending-topk",
 			RedisStopListSyncInterval: time.Second,
+			SnapshotInterval:          10 * time.Second,
+			SnapshotTTL:               15 * time.Minute,
+			ReplicaID:                 "test-replica",
 			AntiBot: config.AntiBotConfig{
 				CacheSize:      1000,
 				MaxTokens:      3,

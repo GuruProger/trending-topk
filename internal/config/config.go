@@ -53,6 +53,9 @@ type StorageConfig struct {
 	RedisURL                  string        // redis(s)://...; пусто — локальные стоп-лист и анти-бот
 	RedisKeyPrefix            string        // Префикс ключей Redis
 	RedisStopListSyncInterval time.Duration // Период обновления локального снапшота стоп-листа из Redis
+	SnapshotInterval          time.Duration // Период сохранения снапшота окна в Redis; 0 — выключено
+	SnapshotTTL               time.Duration // TTL снапшота окна в Redis
+	ReplicaID                 string        // Идентификатор реплики для ключа снапшота (REPLICA_ID)
 	AntiBot                   AntiBotConfig
 }
 
@@ -107,6 +110,9 @@ func Load() *Config {
 			RedisURL:                  getEnv("REDIS_URL", ""),
 			RedisKeyPrefix:            getEnvNonEmpty("REDIS_KEY_PREFIX", "trending-topk"),
 			RedisStopListSyncInterval: getEnvDuration("REDIS_STOPLIST_SYNC_INTERVAL", time.Second),
+			SnapshotInterval:          getEnvDuration("STORAGE_SNAPSHOT_INTERVAL", 10*time.Second),
+			SnapshotTTL:               getEnvDuration("STORAGE_SNAPSHOT_TTL", 15*time.Minute),
+			ReplicaID:                 getEnvNonEmpty("REPLICA_ID", defaultReplicaID()),
 			AntiBot: AntiBotConfig{
 				CacheSize:      getEnvInt("ANTIBOT_CACHE_SIZE", 100000),
 				MaxTokens:      getEnvInt("ANTIBOT_MAX_TOKENS", 3),
@@ -219,6 +225,18 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("storage redis stoplist sync interval must be positive")
 		}
 	}
+	if c.Storage.SnapshotInterval < 0 {
+		return fmt.Errorf("storage snapshot interval must not be negative, got %s", c.Storage.SnapshotInterval)
+	}
+	if c.Storage.SnapshotInterval > 0 && c.Storage.SnapshotInterval < time.Second {
+		return fmt.Errorf("storage snapshot interval must be at least 1s, got %s", c.Storage.SnapshotInterval)
+	}
+	if c.Storage.SnapshotInterval > 0 && c.Storage.SnapshotTTL <= c.Storage.SnapshotInterval {
+		return fmt.Errorf("storage snapshot TTL (%s) must be greater than interval (%s)", c.Storage.SnapshotTTL, c.Storage.SnapshotInterval)
+	}
+	if strings.TrimSpace(c.Storage.ReplicaID) == "" {
+		return fmt.Errorf("storage replica id must not be empty")
+	}
 	if c.Storage.AntiBot.CacheSize <= 0 || c.Storage.AntiBot.MaxTokens <= 0 || c.Storage.AntiBot.RefillInterval <= 0 || c.Storage.AntiBot.TTL <= 0 {
 		return fmt.Errorf("anti-bot parameters must be positive")
 	}
@@ -235,6 +253,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("otel tracing sample ratio must be in 0..1, got %v", c.Observability.TracingSampleRatio)
 	}
 	return nil
+}
+
+// defaultReplicaID возвращает hostname контейнера/хоста как идентификатор реплики.
+func defaultReplicaID() string {
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		return "replica"
+	}
+	return hostname
 }
 
 func getEnv(key, fallback string) string {

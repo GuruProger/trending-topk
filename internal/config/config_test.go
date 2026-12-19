@@ -36,6 +36,9 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.Empty(t, cfg.Storage.RedisURL)
 	assert.Equal(t, "trending-topk", cfg.Storage.RedisKeyPrefix)
 	assert.Equal(t, time.Second, cfg.Storage.RedisStopListSyncInterval)
+	assert.Equal(t, 10*time.Second, cfg.Storage.SnapshotInterval)
+	assert.Equal(t, 15*time.Minute, cfg.Storage.SnapshotTTL)
+	assert.NotEmpty(t, cfg.Storage.ReplicaID)
 	assert.Equal(t, 100000, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 3, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 2*time.Second, cfg.Storage.AntiBot.RefillInterval)
@@ -69,6 +72,9 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	t.Setenv("REDIS_URL", "rediss://redis.internal:6380/1")
 	t.Setenv("REDIS_KEY_PREFIX", "custom-prefix")
 	t.Setenv("REDIS_STOPLIST_SYNC_INTERVAL", "250ms")
+	t.Setenv("STORAGE_SNAPSHOT_INTERVAL", "3s")
+	t.Setenv("STORAGE_SNAPSHOT_TTL", "2m")
+	t.Setenv("REPLICA_ID", "replica-a")
 	t.Setenv("ANTIBOT_CACHE_SIZE", "500")
 	t.Setenv("ANTIBOT_MAX_TOKENS", "7")
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "1500ms")
@@ -104,6 +110,9 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	assert.Equal(t, "rediss://redis.internal:6380/1", cfg.Storage.RedisURL)
 	assert.Equal(t, "custom-prefix", cfg.Storage.RedisKeyPrefix)
 	assert.Equal(t, 250*time.Millisecond, cfg.Storage.RedisStopListSyncInterval)
+	assert.Equal(t, 3*time.Second, cfg.Storage.SnapshotInterval)
+	assert.Equal(t, 2*time.Minute, cfg.Storage.SnapshotTTL)
+	assert.Equal(t, "replica-a", cfg.Storage.ReplicaID)
 	assert.Equal(t, 500, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 7, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 1500*time.Millisecond, cfg.Storage.AntiBot.RefillInterval)
@@ -131,6 +140,9 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	t.Setenv("STORAGE_SHARDS", "0")
 	t.Setenv("REDIS_KEY_PREFIX", "   ")
 	t.Setenv("REDIS_STOPLIST_SYNC_INTERVAL", "not-a-duration")
+	t.Setenv("STORAGE_SNAPSHOT_INTERVAL", "not-a-duration")
+	t.Setenv("STORAGE_SNAPSHOT_TTL", "0s")
+	t.Setenv("REPLICA_ID", "   ")
 	t.Setenv("ANTIBOT_CACHE_SIZE", "-5")
 	t.Setenv("ANTIBOT_MAX_TOKENS", "abc")
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "0s")
@@ -154,6 +166,9 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	assert.Equal(t, 1, cfg.Storage.Shards)
 	assert.Equal(t, "trending-topk", cfg.Storage.RedisKeyPrefix)
 	assert.Equal(t, time.Second, cfg.Storage.RedisStopListSyncInterval)
+	assert.Equal(t, 10*time.Second, cfg.Storage.SnapshotInterval)
+	assert.Equal(t, 15*time.Minute, cfg.Storage.SnapshotTTL)
+	assert.NotEmpty(t, cfg.Storage.ReplicaID)
 	assert.Equal(t, 100000, cfg.Storage.AntiBot.CacheSize)
 	assert.Equal(t, 3, cfg.Storage.AntiBot.MaxTokens)
 	assert.Equal(t, 2*time.Second, cfg.Storage.AntiBot.RefillInterval)
@@ -216,6 +231,9 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 				Shards:                    1,
 				RedisKeyPrefix:            "trending-topk",
 				RedisStopListSyncInterval: time.Second,
+				SnapshotInterval:          10 * time.Second,
+				SnapshotTTL:               15 * time.Minute,
+				ReplicaID:                 "replica-test",
 				AntiBot:                   AntiBotConfig{CacheSize: 100, MaxTokens: 3, RefillInterval: time.Second, TTL: time.Minute},
 			},
 			Observability: ObservabilityConfig{
@@ -288,6 +306,10 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 		{"invalid otel endpoint without host", func(c *Config) { c.Observability.TracingEndpoint = "http://" }},
 		{"otel sample ratio above one", func(c *Config) { c.Observability.TracingSampleRatio = 1.1 }},
 		{"otel sample ratio below zero", func(c *Config) { c.Observability.TracingSampleRatio = -0.1 }},
+		{"snapshot interval too small", func(c *Config) { c.Storage.SnapshotInterval = 500 * time.Millisecond }},
+		{"snapshot interval negative", func(c *Config) { c.Storage.SnapshotInterval = -time.Second }},
+		{"snapshot ttl not greater than interval", func(c *Config) { c.Storage.SnapshotTTL = 10 * time.Second }},
+		{"empty replica id", func(c *Config) { c.Storage.ReplicaID = "  " }},
 	}
 
 	for _, tc := range cases {
