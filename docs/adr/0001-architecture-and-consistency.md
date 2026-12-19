@@ -69,7 +69,7 @@
   SHA-256 + constant-time сравнение, fail-closed при настроенной авторизации.
 - CORS по списку origin, `X-Request-ID`, JSON-ошибки с `request_id`, лимит тела 4KB
   для изменения стоп-листа, лимиты длины/кардинальности query.
-- JSON-логи `slog`, 18 Prometheus-метрик, опциональный OTLP/HTTP трейсинг
+- JSON-логи `slog`, 28 Prometheus-метрик, опциональный OTLP/HTTP трейсинг
   (`OTEL_EXPORTER_OTLP_ENDPOINT`), `/debug/pprof/*` только при `ENABLE_PPROF=true`
   под write-токеном, встроенная OpenAPI 3.1 спека `/openapi.yaml`.
 
@@ -77,15 +77,16 @@
 
 - Unit-тесты, miniredis-тесты адаптеров, property-тесты инвариантов окна и fuzz-тесты
   (`FuzzRingBufferInvariants`, `FuzzHandleMessageRaw/Normalized`).
-- Compose E2E: Kafka → consumer → storage → API, smoke демо-продюсера (9 accepted /
-  6 blocked_antibot), короткий loadtest, проверка `promtool check rules`, сборка
-  Docker-образа и проверка наличия ключей anti-bot в Redis.
+- Compose E2E: Kafka → consumer → storage → API (+ DLQ), smoke демо-продюсера
+  (9 accepted / 6 blocked_antibot), короткий loadgen/loadtest, проверка
+  `promtool check rules`, сборка Docker-образа и проверка ключей anti-bot/dedup в Redis.
+- DLQ, Redis-дедупликация и lag-метрики описаны в ADR-0002.
 
 ## Последствия и ограничения
 
-- Состояние окна и дедупликации остаётся локальным для процесса; для HA нужны
-  партиционирование Kafka по `query`, stateful ownership и холодный старт/warmup —
-  вне рамок MVP.
+- Состояние окна остаётся локальным для процесса; дедупликация может быть общей
+  через Redis (ADR-0002). Для HA нужны партиционирование Kafka по `query`, stateful
+  ownership и холодный старт/warmup — вне рамок этого ADR.
 - Redis используется как общее состояние стоп-листа/анти-бота, но не как хранилище
   окна; для продакшена нужны мониторинг доступности Redis, репликация/AOF и
   Alertmanager.

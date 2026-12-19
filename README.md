@@ -123,7 +123,9 @@ read-only токеном `API_READ_TOKEN`. Токены поддерживают
 | `KAFKA_BROKERS` | `localhost:9092` | Адреса брокеров Kafka через запятую; каждый в формате `host:port` |
 | `KAFKA_TOPIC` | `search_events` | Топик с событиями |
 | `KAFKA_GROUP_ID` | `trending_service` | Consumer group |
-| `CONSUMER_DEDUP_CACHE_SIZE` | `100000` | Размер LRU-кэша дедупликации по `event_id` |
+| `CONSUMER_DEDUP_CACHE_SIZE` | `100000` | Размер локального LRU-кэша дедупликации по `event_id` (если `REDIS_URL` не задан) |
+| `CONSUMER_DEDUP_TTL` | `1h` | TTL ключа `event_id` в Redis-дедупликации (при `REDIS_URL`) |
+| `KAFKA_DLQ_TOPIC` | `search_events_dlq` | Dead-letter topic для poison-сообщений (`invalid_json`/`invalid_query`); пусто — DLQ выключен |
 | `STORAGE_WINDOW_SIZE` | `5m` | Размер скользящего окна |
 | `STORAGE_BUCKET_SIZE` | `1s` | Бакет окна; кратен секунде и делит окно нацело |
 | `STORAGE_CACHE_TTL` | `500ms` | TTL кэша топа |
@@ -146,8 +148,8 @@ read-only токеном `API_READ_TOKEN`. Токены поддерживают
 `getEnvFloat` — вне `0..1`), а также пустые строковые (`LOG_LEVEL`, `REDIS_KEY_PREFIX`, `OTEL_SERVICE_NAME`)
 заменяются значениями по умолчанию. Семантически несовместимая конфигурация, прошедшая разбор (порт вне `1..65535`,
 брокер не `host:port`, бакет меньше секунды или не кратен ей, окно меньше бакета или не делится на бакет нацело,
-`STORAGE_SHARDS > 64`, некорректный `REDIS_URL` (схема не `redis`/`rediss` или нет host), некорректный
-OTLP-endpoint), останавливает старт сервиса с понятной ошибкой. `KAFKA_BROKERS=a:9092,b:9092` поддерживается —
+`STORAGE_SHARDS > 64`, нецелевой `CONSUMER_DEDUP_TTL`, пробелы в `KAFKA_DLQ_TOPIC`, некорректный `REDIS_URL`
+(схема не `redis`/`rediss` или нет host), некорректный OTLP-endpoint), останавливает старт сервиса с понятной ошибкой. `KAFKA_BROKERS=a:9092,b:9092` поддерживается —
 пробелы вокруг адресов обрезаются.
 
 Пример включения авторизации записи стоп-листа:
@@ -210,7 +212,8 @@ trending-topk/
 │   ├── server/main.go              # Точка входа, выбор local/Redis storage, OTel, graceful shutdown
 │   ├── server/main_test.go         # Тесты shutdown, buildStorage (local/Redis), ошибок и полной обвязки
 │   ├── producer/main.go            # Демо-продюсер (батчи, анти-бот 9 accepted / 6 blocked)
-│   └── loadtest/                   # Нагрузочный генератор HTTP API + тесты
+│   ├── loadtest/                   # Нагрузочный генератор HTTP API + тесты
+│   └── loadgen/                    # Нагрузочный/soak-генератор Kafka-потока (дубли, poison) + тесты
 ├── internal/
 │   ├── api/
 │   │   ├── handler.go              # Роуты, Bearer auth write/read и ротация токенов
@@ -226,7 +229,11 @@ trending-topk/
 │   │   ├── config.go               # Env-конфигурация (CSV брокеры, OTel, лимиты) и валидация
 │   │   └── config_test.go
 │   ├── consumer/
-│   │   ├── kafka.go                # Consumer: валидация, дедупликация event_id, метрики
+│   │   ├── kafka.go                # Consumer: FetchMessage + commit после обработки/DLQ, lag-метрики
+│   │   ├── dlq.go                  # DeadLetter, Kafka DLQ publisher (Payload base64 без потерь)
+│   │   ├── dedup.go                # DedupStore: локальный LRU или Redis SET NX EX
+│   │   ├── dlq_test.go             # DLQ success/failure, commit semantics, retries
+│   │   ├── dedup_test.go           # LRU, Redis между репликами/рестартом, TTL, fail-open
 │   │   ├── kafka_test.go           # Тесты цикла, handleMessage и дедупликации
 │   │   ├── kafka_bench_test.go     # Бенчмарки handleMessage (unique/duplicate)
 │   │   └── kafka_fuzz_test.go      # Fuzz raw/normalized сообщений consumer'а
@@ -235,7 +242,7 @@ trending-topk/
 │   ├── observability/
 │   │   ├── logger.go               # JSON slog-логгер по LOG_LEVEL
 │   │   └── tracing.go              # Опциональный OTLP/HTTP экспорт трейсов
-│   ├── metrics/metrics.go          # Определения 18 Prometheus-метрик
+│   ├── metrics/metrics.go          # Определения 28 Prometheus-метрик
 │   ├── models/event.go             # Контракт SearchEvent (включая event_id)
 │   └── storage/
 │       ├── storage.go              # Интерфейсы TrendingStorage/StopListStore/AntiBotLimiter, Options, Dependencies
@@ -252,10 +259,11 @@ trending-topk/
 │   └── smoke.sh                    # Smoke: демо-продюсер, accepted/blocked, /api/v1/trending
 ├── monitoring/
 │   ├── prometheus.yml              # Конфиг Prometheus + rule_files
-│   ├── alerts.yml                  # 6 алертов (down, latency, 5xx, cache, lag, anti-bot)
+│   ├── alerts.yml                  # 11 алертов (down, latency, 5xx, cache, lag, anti-bot, DLQ, dedup, queue)
 │   └── grafana/provisioning/       # Auto-provisioned datasources & dashboards
 ├── docs/
-│   ├── adr/0001-architecture-and-consistency.md # Короткий ADR по решениям и consistency-модели
+│   ├── adr/0001-architecture-and-consistency.md # ADR по in-memory окну, шардам и Redis
+│   ├── adr/0002-write-path-reliability.md       # ADR по DLQ, Redis-дедупликации и lag-метрикам
 │   └── screenshots/               # Скриншоты для README
 ├── LICENSE                         # MIT License
 ├── Dockerfile                      # Multi-stage сборка (образы закреплены по digest)
@@ -704,7 +712,7 @@ Docker-стека.
 
 ## 📊 Мониторинг
 
-Сервис экспортирует **18 метрик Prometheus**, сгруппированных по назначению.
+Сервис экспортирует **28 метрик Prometheus**, сгруппированных по назначению.
 
 ### Business-метрики
 
@@ -712,7 +720,10 @@ Docker-стека.
   `blocked_stoplist`, `blocked_antibot`, `outdated`, `invalid_query`, `invalid_json`,
   `query_too_long` (длиннее `STORAGE_MAX_QUERY_LENGTH`), `cardinality_exceeded` (лимит уникальных query в окне)
 - `trending_antibot_blocked_total` — счётчик отфильтрованных анти-ботом запросов
-- `trending_dedup_cache_hits_total` / `trending_dedup_cache_misses_total` — попадания/промахи LRU дедупликации
+- `trending_dedup_cache_hits_total` / `trending_dedup_cache_misses_total` — попадания/промахи дедупликации
+- `trending_dedup_errors_total` — ошибки внешнего хранилища дедупликации (fail-open)
+- `trending_dlq_messages_total{reason}` — poison-сообщения, опубликованные в DLQ (`invalid_json`, `invalid_query`)
+- `trending_dlq_publish_errors_total` — ошибки публикации в DLQ (consumer останавливается без commit offset)
 
 ### Performance-метрики
 
@@ -721,6 +732,8 @@ Docker-стека.
 - `trending_api_in_flight_requests` — gauge одновременно обрабатываемых HTTP-запросов (конкурентность)
 - `trending_consumer_processing_duration_seconds` — время обработки одного Kafka-сообщения
 - `trending_kafka_message_lag_seconds` — отставание от реального времени
+- `trending_kafka_consumer_lag_messages` / `_queue_length` / `_queue_capacity` — lag и заполнение очереди reader'а
+- `trending_kafka_consumer_fetches_total` / `_messages_total` / `_fetch_errors_total` / `_rebalances_total` — активность consumer group
 - `trending_cache_rebuild_duration_seconds` — время самой тяжёлой операции
 
 ### Resource-метрики
@@ -730,7 +743,7 @@ Docker-стека.
 - `trending_storage_max_unique_queries` — лимит уникальных query
 - `trending_storage_unique_queries` — уникальных запросов в окне (насыщение лимита)
 - `trending_storage_total_events` — суммарное количество событий в окне
-- `trending_dedup_cache_size` — текущий размер LRU событий (`event_id`)
+- `trending_dedup_cache_size` — текущий размер локального LRU событий (`event_id`; в Redis-режиме не ведётся)
 - `trending_antibot_cache_size` — размер LRU-кэша анти-бота
 - `trending_stoplist_size` — размер стоп-листа
 
@@ -754,11 +767,19 @@ trending_api_in_flight_requests
 
 # Насыщение окна уникальными запросами (0..1)
 trending_storage_unique_queries / trending_storage_max_unique_queries
+
+# Поток poison-сообщений в DLQ и ошибки публикации
+sum by (reason) (rate(trending_dlq_messages_total[1m]))
+increase(trending_dlq_publish_errors_total[5m])
+
+# Consumer lag (сообщения) и заполнение очереди reader'а
+trending_kafka_consumer_lag_messages
+trending_kafka_consumer_queue_length / clamp_min(trending_kafka_consumer_queue_capacity, 1)
 ```
 
 ### Готовый Grafana-дашборд
 
-Docker-compose автоматически поднимает Grafana с provisioned дашбордом **«Trending TopK Service»**, содержащим 7 ключевых
+Docker-compose автоматически поднимает Grafana с provisioned дашбордом **«Trending TopK Service»**, содержащим 11 ключевых
 панелей:
 
 - Events Processing Rate по статусам
@@ -767,6 +788,10 @@ Docker-compose автоматически поднимает Grafana с provisio
 - Cache Rebuild Duration (p99)
 - Kafka Message Lag (p95)
 - Anti-Bot Cache Size & Stop List Size
+- DLQ & Dedup Errors (per second)
+- Kafka Consumer Lag & Queue
+- Dedup Cache Hits / Misses (per second)
+- Kafka Consumer Activity (fetches/messages/errors/rebalances)
 
 Скриншот дашборда — в [начале README](#trending-topk).
 
@@ -796,6 +821,11 @@ http://localhost:9090/alerts.
 | `TrendingCacheRebuildSlow` | p99 пересборки кэша > 100ms 5 минут | warning |
 | `TrendingKafkaLagHigh` | p95 lag событий Kafka > 10s 5 минут | warning |
 | `TrendingAntiBotBlockRatioHigh` | анти-бот блокирует > 50% событий 10 минут | warning |
+| `TrendingDLQPublishFailed` | ошибки публикации poison-сообщения в DLQ | critical |
+| `TrendingDLQPoisonRateHigh` | доля poison-сообщений в DLQ > 5% 10 минут | warning |
+| `TrendingDedupErrors` | ошибки Redis-дедупликации (fail-open) | warning |
+| `TrendingKafkaConsumerLagHigh` | consumer lag > 10000 сообщений 5 минут | warning |
+| `TrendingKafkaQueueSaturated` | очередь reader'а заполнена > 80% 5 минут | warning |
 
 Alertmanager в MVP не поднимается — правила видны в Prometheus, но для уведомлений (Telegram/Slack/PagerDuty) нужно
 добавить Alertmanager и настроить маршруты. Валидация правил:
@@ -941,18 +971,19 @@ go test ./internal/consumer -run='^$' -fuzz=FuzzHandleMessageNormalized -fuzztim
 make lint
 ```
 
-**165 unit-тестов + 3 fuzz-цели + 15 бенчмарков + compose-интеграционный тест (тег `integration`). Покрытие:**
+**192 unit-теста + 3 fuzz-цели + 15 бенчмарков + compose-интеграционный тест (тег `integration`). Покрытие:**
 
 | Пакет | Тесты | Покрытие |
 |-------|------:|---------:|
 | `internal/storage` | 82 | 94.3% |
 | `internal/api` | 29 | 94.7% |
-| `internal/consumer` | 16 | 96.5% |
+| `internal/consumer` | 31 | 87.1% |
 | `internal/config` | 6 | 99.0% |
 | `internal/observability` | 8 | 93.9% |
-| `cmd/server` | 12 | 81.4% |
+| `cmd/server` | 14 | 82.1% |
 | `cmd/producer` | 7 | 49.2% |
-| `cmd/loadtest` | 5 | 69.2% |
+| `cmd/loadtest` | 5 | 70.0% |
+| `cmd/loadgen` | 10 | 83.6% |
 
 - `storage`: StopList (персистентность, конкурентная запись, битый файл, ошибки загрузки/записи с сохранением
   in-memory состояния), AntiBot (пустой `user_id`, конкурентное создание корзины), RingBuffer (граница окна, скачок
@@ -971,13 +1002,16 @@ make lint
   origin, preflight, отключение), метрики middleware (исключение служебных путей, `unmatched`, in-flight gauge),
   pprof с авторизацией и без, ошибка `StopListStore` (Add/Remove) → JSON `500`
 - `consumer`: валидация и нормализация событий (пустой `query`, `timestamp ≤ 0`, клампинг будущего timestamp),
-  дедупликация `event_id`, вытеснение LRU и метрики dedup, тестируемый цикл `Start` через fake reader; бенчмарки
+  дедупликация `event_id`, вытеснение LRU и метрики dedup, тестируемый цикл `Start` через fake reader,
+  DLQ (payload без потерь, ошибка публикации → нет commit, retries), Redis-дедупликация между репликами/рестартом,
+  TTL и fail-open, lag/queue метрики из `Reader.Stats()`; бенчмарки
   `HandleMessage` unique/duplicate; fuzz `FuzzHandleMessageRaw` (произвольные байты без паники, всё дошедшее до
   storage прошло валидацию) и `FuzzHandleMessageNormalized` (нормализация пустого query/timestamp, дедупликация,
   регрессия невалидного UTF-8 → U+FFFD)
-- `config`: значения по умолчанию, env-переопределения (включая `KAFKA_BROKERS=a:9092,b:9092`, токены, OTel,
-  `STORAGE_SHARDS`, `REDIS_URL`, `REDIS_KEY_PREFIX`, `REDIS_STOPLIST_SYNC_INTERVAL`), fallback битых значений и
-  семантическая валидация (брокеры, лимиты, шарды 1..64, Redis URL/prefix/interval, OTLP endpoint, sample ratio)
+- `config`: значения по умолчанию, env-переопределения (включая `KAFKA_BROKERS=a:9092,b:9092`, `KAFKA_DLQ_TOPIC`,
+  `CONSUMER_DEDUP_TTL`, токены, OTel, `STORAGE_SHARDS`, `REDIS_URL`, `REDIS_KEY_PREFIX`,
+  `REDIS_STOPLIST_SYNC_INTERVAL`), fallback битых значений и семантическая валидация (брокеры, лимиты, DLQ topic,
+  dedup TTL, шарды 1..64, Redis URL/prefix/interval, OTLP endpoint, sample ratio)
 - `observability`: JSON-логгер и уровни, парсинг/нормализация OTLP endpoint, no-op без endpoint, реальный экспорт
   спанов в тестовый OTLP-сервер и shutdown
 - `server`: graceful shutdown по сигналу, ошибка listener/`Serve`, ошибка валидации конфига до запуска ресурсов,
@@ -986,11 +1020,14 @@ make lint
   Redis-режиме (miniredis), ошибка `PING` Redis и ошибка инициализации хранилища до старта listener
 - `producer`: структура батчей/сценариев, ожидания 9 accepted / 6 blocked_antibot, уникальность `event_id`,
   батчевая запись одним вызовом и проброс ошибок
+- `loadgen`: валидация флагов, генерация valid/duplicate/poison с ключом `query`, hash-balancer, ошибки writer'а,
+  отмена контекста, формат summary
 - `loadtest`: валидация флагов, перцентили, успешный/ошибочный сценарии, ограничение RPS
 - CI (GitHub Actions): `gofmt`, `go build`, `go vet`, `golangci-lint` v2.16.0 и `go test -race -cover` на каждый
   push/PR + отдельный job: `docker compose config`, сборка Docker-образа `app`, `promtool check rules` для алертов,
-  стек Kafka + Redis + app, интеграционный тест Kafka → consumer → API, smoke-проверка (9 accepted / 6
-  blocked_antibot), проверка ключей анти-бота в Redis и короткий loadtest (3s, 20 воркеров, max error rate 0.01)
+  стек Kafka + Redis + app, интеграционный тест Kafka → consumer → API (включая poison → DLQ), smoke-проверка
+  (9 accepted / 6 blocked_antibot), проверка ключей анти-бота и dedup в Redis, короткий loadgen (5s) и короткий
+  loadtest (3s, 20 воркеров, max error rate 0.01)
 
 ### Нагрузочный тест
 
@@ -1018,13 +1055,16 @@ docker compose up -d --build
 
 # 2. Интеграционный тест Kafka -> consumer -> storage -> API (build-тег integration)
 make test-integration
-# внутри: 5 событий + дубль event_id в Kafka, ожидание query в /api/v1/trending и рост dedup duplicate
+# внутри: 5 событий + дубль event_id + poison в Kafka, ожидание query в /api/v1/trending,
+# рост dedup duplicate, DLQ invalid_json и чтение DLQ-записи с исходным payload
 
 # 3. Smoke демо-продюсера и метрик (ожидает +9 accepted, +6 blocked_antibot и 200 от API)
 make smoke
 
-# 4. Общее состояние в Redis и короткий loadtest
+# 4. Общее состояние в Redis, короткий loadgen (Kafka) и loadtest (HTTP)
 docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:antibot:*' | head
+docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:dedup:*' | head
+go run ./cmd/loadgen -brokers localhost:9092 -topic search_events -duration 10s -rate 500 -poison-rate 0.05
 go run ./cmd/loadtest -url "http://localhost:8080/api/v1/trending?limit=10" -duration 3s -concurrency 20
 
 # 5. Ручные проверки API/pprof/OpenAPI/CORS
@@ -1045,9 +1085,10 @@ curl -s http://localhost:9090/api/v1/rules | head
 ```
 
 Ожидаемо: топ непустой, после демо-продюсера `accepted` вырос на 9, `blocked_antibot` — на 6, дубль `event_id`
-учтён в `duplicate` и `dedup_cache_hits_total`; в Redis появились ключи `trending-topk:antibot:*` и
-`trending-topk:stoplist:words`, loadtest завершился без ошибок; Prometheus target `app:8080` — `up`, правила алертов
-загружены, дашборд Grafana заполнен, `spam` остаётся в стоп-листе после рестарта (Redis). Скрипт `scripts/smoke.sh`
+учтён в `duplicate` и `dedup_cache_hits_total`; poison-сообщения попали в `search_events_dlq` и метрику
+`trending_dlq_messages_total`; в Redis появились ключи `trending-topk:antibot:*`, `trending-topk:dedup:*` и
+`trending-topk:stoplist:words`; loadgen и loadtest завершились без ошибок; Prometheus target `app:8080` — `up`,
+правила алертов загружены, дашборд Grafana заполнен, `spam` остаётся в стоп-листе после рестарта (Redis). Скрипт `scripts/smoke.sh`
 завершается кодом `1` с диагностикой в stderr, если прирост метрик или ответ API не совпал с ожиданием.
 
 ---
@@ -1066,14 +1107,15 @@ curl -s http://localhost:9090/api/v1/rules | head
 | Анти-бот: локальный LRU или Redis Lua по паре `(user_id, query)` | в Redis-режиме fail-open при недоступном Redis; лимиты по пользователю на все запросы не общие; `trending_antibot_cache_size` не ведётся | Redis HA с мониторингом, отдельный ключ/лимит по `user_id`, fail-closed там, где важнее защита |
 | Redis — опциональная внешняя зависимость | при `REDIS_URL` старт падает, если Redis недоступен (`PING` 3s); в работе возможна деградация fail-open | HA Redis (Sentinel/Cluster), AOF/репликация, алерты на доступность и латентность |
 | Bearer-токены стоп-листа (write/read + ротация `*_PREVIOUS`) | нет полноценных ролей, per-user токенов и аудита | OAuth2/mTLS + RBAC, per-token scopes и аудит-лог |
-| Дедупликация `event_id` ограничена LRU в памяти | после рестарта или вытеснения из LRU повтор может пройти | идемпотентное хранилище / compacted topic / окно по времени |
+| Дедупликация `event_id`: LRU в памяти или Redis SET NX EX с TTL `CONSUMER_DEDUP_TTL` | в Redis-режиме переживает рестарт и общая между репликами в пределах TTL; при недоступном Redis — fail-open (возможны дубли); без Redis рестарт/вытеснение LRU теряет память о дублях | Redis HA, идемпотентное хранилище / compacted topic / окно по времени |
 | Окно и бакет меняются только через env + рестарт | нельзя динамически изменить окно без потери состояния | перезапуск с новым конфигом или версионирование снапшотов |
-| Нагрузочный тест покрывает HTTP API; pprof снят под краткой нагрузкой | нет длительного soak-теста с Kafka-потоком, access-лог на info синхронный (см. pprof) | k6/vegeta + асинхронный логгер, длительный прогон с реальным потоком и SLO-бюджетами |
+| `cmd/loadgen` даёт Kafka-поток (дубли/poison), `cmd/loadtest` — HTTP API; длительного soak на часы нет | e2e-замер 20s: ~9.4k сообщений, 0 ошибок loadgen, DLQ 460, consumer lag 0; access-лог на info синхронный (см. pprof) | длительный soak с SLO-бюджетами, асинхронный логгер и pprof до/после |
 | Алерты без Alertmanager | нет уведомлений, только UI Prometheus | Alertmanager + маршруты в Telegram/Slack/PagerDuty |
 | Нет HA и zero-downtime обновлений | один процесс (пусть и с in-process шардами) | несколько инстансов, stateful ownership, PDB и план warmup |
 
 **Лицензия:** [MIT](LICENSE). Архитектурные решения и модель согласованности описаны в
-[ADR-0001](docs/adr/0001-architecture-and-consistency.md).
+[ADR-0001](docs/adr/0001-architecture-and-consistency.md) и
+[ADR-0002](docs/adr/0002-write-path-reliability.md).
 
 **Куда развивать:** распределённое шардирование Kafka по `hash(query)` с сетевым merge-слоем, persistence
 истории/снапшотов окна, query velocity limit, Redis HA и Alertmanager, Helm-чарт и длительные нагрузочные прогоны с
