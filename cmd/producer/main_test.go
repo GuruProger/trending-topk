@@ -159,6 +159,21 @@ func TestSendBatchPropagatesWriteError(t *testing.T) {
 	assert.Equal(t, 1, writer.calls)
 }
 
+func TestSendBatchRejectsInvalidEventBeforeWrite(t *testing.T) {
+	events := []models.SearchEvent{
+		{Query: "", Timestamp: 1716800000000, UserID: "usr_8a3f2b1c"},
+	}
+	writer := &captureWriter{}
+
+	err := sendBatch(writer, events)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "валидация события")
+	assert.Contains(t, err.Error(), "query")
+	assert.Equal(t, 0, writer.calls, "невалидный батч не должен уходить в Kafka")
+	assert.Empty(t, writer.messages)
+}
+
 func uniqueValues(values []string) map[string]struct{} {
 	unique := make(map[string]struct{}, len(values))
 	for _, v := range values {

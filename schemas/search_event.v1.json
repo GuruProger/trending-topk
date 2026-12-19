@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GuruProger/trending-topk/schemas/search_event.v1.json",
+  "title": "SearchEvent v1",
+  "description": "Событие поиска из Kafka-топика search_events: канонический контракт producer -> consumer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["query", "timestamp", "user_id"],
+  "properties": {
+    "query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Поисковый запрос. Длина ограничена 256 символами (значение по умолчанию STORAGE_MAX_QUERY_LENGTH)."
+    },
+    "timestamp": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Время события в Unix-миллисекундах. Consumer нормализует неположительные значения, канонический контракт требует timestamp > 0."
+    },
+    "user_id": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Идентификатор пользователя. Пустая строка допустима: события без стабильного ID пропускают анти-бот."
+    },
+    "event_id": {
+      "type": "string",
+      "maxLength": 256,
+      "description": "Опциональный ключ идемпотентности: consumer дедуплицирует повторные доставки одного события."
+    }
+  }
+}

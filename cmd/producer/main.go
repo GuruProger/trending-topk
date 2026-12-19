@@ -16,6 +16,7 @@ import (
 	"github.com/GuruProger/trending-topk/internal/config"
 	"github.com/GuruProger/trending-topk/internal/models"
 	"github.com/GuruProger/trending-topk/internal/observability"
+	"github.com/GuruProger/trending-topk/schemas"
 )
 
 const (
@@ -247,6 +248,10 @@ func sendBatch(writer messageWriter, events []models.SearchEvent) error {
 		data, err := json.Marshal(event)
 		if err != nil {
 			return fmt.Errorf("сериализация события %s: %w", event.EventID, err)
+		}
+		if err := schemas.ValidateSearchEvent(data); err != nil {
+			return fmt.Errorf("валидация события %s по схеме %s v%d: %w",
+				event.EventID, schemas.SchemaID, schemas.SchemaVersion, err)
 		}
 		slog.Debug("событие подготовлено",
 			"event_id", event.EventID,

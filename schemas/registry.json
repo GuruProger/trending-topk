@@ -1,0 +1,13 @@
+{
+  "registry": "trending-topk",
+  "schemas": [
+    {
+      "subject": "search_events-value",
+      "schema_id": "search_event",
+      "version": 1,
+      "format": "json-schema-2020-12",
+      "file": "search_event.v1.json",
+      "compatibility": "BACKWARD"
+    }
+  ]
+}
