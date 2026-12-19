@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+
+	"github.com/GuruProger/trending-topk/internal/storage"
 )
 
 func (h *Handler) getTrending(w http.ResponseWriter, r *http.Request) {
@@ -23,13 +25,31 @@ func (h *Handler) getTrending(w http.ResponseWriter, r *http.Request) {
 		limit = 100
 	}
 
-	top := h.storage.GetTop(limit)
+	var (
+		entries []storage.QueryCount
+		partial bool
+	)
+	if h.globalTop != nil {
+		entries, partial = h.globalTop.GetTopEntries(r.Context(), limit)
+	} else {
+		entries = h.storage.GetTopEntries(limit)
+	}
+
+	top := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		top = append(top, entry.Query)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 
-	response := map[string]interface{}{
-		"queries": top,
-		"count":   len(top),
+	response := struct {
+		Queries []string `json:"queries"`
+		Count   int      `json:"count"`
+		Partial bool     `json:"partial,omitempty"`
+	}{
+		Queries: top,
+		Count:   len(top),
+		Partial: partial,
 	}
 
 	if err := json.NewEncoder(w).Encode(response); err != nil {

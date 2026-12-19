@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/GuruProger/trending-topk/internal/api"
+	"github.com/GuruProger/trending-topk/internal/cluster"
 	"github.com/GuruProger/trending-topk/internal/config"
 	"github.com/GuruProger/trending-topk/internal/consumer"
 	"github.com/GuruProger/trending-topk/internal/observability"
@@ -240,10 +241,24 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 	r.Use(api.MetricsMiddleware)
 	r.Use(middleware.Timeout(10 * time.Second))
 
-	handler := api.NewHandler(store,
+	merger := cluster.NewMerger(store, cluster.Options{
+		Peers:   cfg.Server.PeerURLs,
+		Timeout: cfg.Server.MergeTimeout,
+		Token:   cfg.Server.InternalToken,
+	})
+	if merger.PeerCount() > 0 {
+		logger.Info("горизонтальный merge top-K включён",
+			"peers", cfg.Server.PeerURLs, "timeout", cfg.Server.MergeTimeout.String())
+	}
+	handlerOpts := []api.Option{
 		api.WithAPITokenRotation(cfg.Server.APIToken, cfg.Server.APITokenPrevious),
 		api.WithReadTokenRotation(cfg.Server.APIReadToken, cfg.Server.APIReadTokenPrevious),
-	)
+		api.WithInternalToken(cfg.Server.InternalToken),
+	}
+	if merger.PeerCount() > 0 {
+		handlerOpts = append(handlerOpts, api.WithGlobalTop(merger))
+	}
+	handler := api.NewHandler(store, handlerOpts...)
 	handler.RegisterRoutes(r)
 
 	// Эндпоинт для Prometheus.

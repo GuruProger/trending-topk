@@ -24,8 +24,8 @@ type AntiBotLimiter interface {
 
 // QueryCount — пара query/количество, используемая при слиянии top-K между шардами.
 type QueryCount struct {
-	Query string
-	Count int
+	Query string `json:"query"`
+	Count int    `json:"count"`
 }
 
 // TrendingStorage определяет контракт для хранилища.

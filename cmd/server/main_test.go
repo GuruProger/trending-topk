@@ -73,6 +73,7 @@ func testConfig(t *testing.T) *config.Config {
 			Port:              "8080",
 			CORSAllowedOrigin: "*",
 			LogLevel:          "error",
+			MergeTimeout:      2 * time.Second,
 		},
 		Kafka: config.KafkaConfig{
 			Brokers:        []string{"localhost:9092"},

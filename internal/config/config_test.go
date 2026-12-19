@@ -19,6 +19,9 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.Equal(t, "*", cfg.Server.CORSAllowedOrigin)
 	assert.Equal(t, "info", cfg.Server.LogLevel)
 	assert.False(t, cfg.Server.EnablePprof)
+	assert.Empty(t, cfg.Server.PeerURLs)
+	assert.Empty(t, cfg.Server.InternalToken)
+	assert.Equal(t, 2*time.Second, cfg.Server.MergeTimeout)
 	assert.Equal(t, []string{"localhost:9092"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 100000, cfg.Kafka.DedupCacheSize)
 	assert.Equal(t, time.Hour, cfg.Kafka.DedupTTL)
@@ -52,6 +55,9 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	t.Setenv("CORS_ALLOWED_ORIGIN", "https://widget.example")
 	t.Setenv("LOG_LEVEL", "debug")
 	t.Setenv("ENABLE_PPROF", "true")
+	t.Setenv("PEER_URLS", "http://app-a:8080, http://app-b:8080/")
+	t.Setenv("INTERNAL_TOKEN", "internal-secret")
+	t.Setenv("MERGE_TIMEOUT", "750ms")
 	t.Setenv("KAFKA_BROKERS", " kafka-1:9092, kafka-2:9093 , ")
 	t.Setenv("STORAGE_WINDOW_SIZE", "10m")
 	t.Setenv("STORAGE_BUCKET_SIZE", "2s")
@@ -84,6 +90,9 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	assert.Equal(t, "https://widget.example", cfg.Server.CORSAllowedOrigin)
 	assert.Equal(t, "debug", cfg.Server.LogLevel)
 	assert.True(t, cfg.Server.EnablePprof)
+	assert.Equal(t, []string{"http://app-a:8080", "http://app-b:8080/"}, cfg.Server.PeerURLs)
+	assert.Equal(t, "internal-secret", cfg.Server.InternalToken)
+	assert.Equal(t, 750*time.Millisecond, cfg.Server.MergeTimeout)
 	assert.Equal(t, []string{"kafka-1:9092", "kafka-2:9093"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 10*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, 2*time.Second, cfg.Storage.BucketSize)
@@ -111,6 +120,8 @@ func TestLoad_EnvOverrides(t *testing.T) {
 func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	t.Setenv("LOG_LEVEL", "")
 	t.Setenv("ENABLE_PPROF", "maybe")
+	t.Setenv("PEER_URLS", " , , ")
+	t.Setenv("MERGE_TIMEOUT", "not-a-duration")
 	t.Setenv("KAFKA_BROKERS", " , , ")
 	t.Setenv("STORAGE_WINDOW_SIZE", "not-a-duration")
 	t.Setenv("STORAGE_BUCKET_SIZE", "0s")
@@ -132,6 +143,8 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 
 	assert.Equal(t, "info", cfg.Server.LogLevel)
 	assert.False(t, cfg.Server.EnablePprof)
+	assert.Empty(t, cfg.Server.PeerURLs)
+	assert.Equal(t, 2*time.Second, cfg.Server.MergeTimeout)
 	assert.Equal(t, []string{"localhost:9092"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, time.Second, cfg.Storage.BucketSize)
@@ -184,9 +197,12 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 				Port:              "8080",
 				CORSAllowedOrigin: "*",
 				LogLevel:          "info",
+				MergeTimeout:      2 * time.Second,
 			},
 			Kafka: KafkaConfig{
 				Brokers:        []string{"localhost:9092", "kafka-2:9093"},
+				Topic:          "search_events",
+				GroupID:        "trending_service",
 				DedupCacheSize: 1000,
 				DedupTTL:       time.Hour,
 				DLQTopic:       "search_events_dlq",
@@ -217,6 +233,17 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 		{"non-numeric port", func(c *Config) { c.Server.Port = "http" }},
 		{"port out of range", func(c *Config) { c.Server.Port = "70000" }},
 		{"unknown log level", func(c *Config) { c.Server.LogLevel = "verbose" }},
+		{"empty kafka topic", func(c *Config) { c.Kafka.Topic = "" }},
+		{"blank kafka topic", func(c *Config) { c.Kafka.Topic = "  " }},
+		{"kafka topic with spaces", func(c *Config) { c.Kafka.Topic = " search_events " }},
+		{"empty kafka group", func(c *Config) { c.Kafka.GroupID = "" }},
+		{"blank kafka group", func(c *Config) { c.Kafka.GroupID = "  " }},
+		{"kafka group with spaces", func(c *Config) { c.Kafka.GroupID = " trending_service " }},
+		{"dlq equals source topic", func(c *Config) { c.Kafka.DLQTopic = c.Kafka.Topic }},
+		{"zero merge timeout", func(c *Config) { c.Server.MergeTimeout = 0 }},
+		{"invalid peer scheme", func(c *Config) { c.Server.PeerURLs = []string{"grpc://app-a:8080"} }},
+		{"peer without host", func(c *Config) { c.Server.PeerURLs = []string{"http://"} }},
+		{"blank peer", func(c *Config) { c.Server.PeerURLs = []string{" "} }},
 		{"empty brokers", func(c *Config) { c.Kafka.Brokers = nil }},
 		{"blank broker", func(c *Config) { c.Kafka.Brokers = []string{"localhost:9092", " "} }},
 		{"broker without port", func(c *Config) { c.Kafka.Brokers = []string{"kafka"} }},

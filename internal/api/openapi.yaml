@@ -31,6 +31,7 @@ paths:
       summary: Топ поисковых запросов
       description: |
         Возвращает до `limit` самых частых запросов в скользящем окне, отсортированных по убыванию частоты. Значение по умолчанию — 10; нечисловое значение или значение меньше 1 возвращает 400; значения больше 100 обрезаются до 100.
+        В кластерном режиме (непустой `PEER_URLS`) топ собирается сетевым merge по репликам; при недоступности хотя бы одного пира ответ содержит `partial: true` и частичный топ по живым репликам.
       security: []
       parameters:
         - name: limit
@@ -388,7 +389,7 @@ components:
   schemas:
     TrendingResponse:
       type: object
-      description: Топ поисковых запросов.
+      description: Топ поисковых запросов. В кластерном режиме при ошибке/таймауте пира содержит `partial: true`.
       required:
         - queries
         - count
@@ -406,6 +407,11 @@ components:
           description: Количество элементов в `queries`.
           examples:
             - 2
+        partial:
+          type: boolean
+          description: Присутствует и равно `true`, если часть пиров кластера не ответила и топ неполный.
+          examples:
+            - true
     StopList:
       type: object
       description: Стоп-лист.

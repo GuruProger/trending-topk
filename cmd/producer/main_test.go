@@ -144,6 +144,7 @@ func TestSendBatchWritesAllEventsInOneCall(t *testing.T) {
 		assert.Equal(t, events[i].UserID, got.UserID)
 		assert.Equal(t, events[i].Query, got.Query)
 		assert.Equal(t, events[i].Timestamp, got.Timestamp)
+		assert.Equal(t, []byte(events[i].Query), msg.Key, "ключ сообщения — query для hash-партиционирования")
 	}
 }
 

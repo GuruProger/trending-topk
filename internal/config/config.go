@@ -20,13 +20,16 @@ type Config struct {
 
 type ServerConfig struct {
 	Port                 string
-	APIToken             string // Если задан, требуется для изменения стоп-листа (Bearer)
-	APITokenPrevious     string // Предыдущий write-токен на время ротации; принимается наравне с APIToken
-	APIReadToken         string // Если задан, GET стоп-листа требует Bearer read- или write-токен
-	APIReadTokenPrevious string // Предыдущий read-токен на время ротации
-	CORSAllowedOrigin    string // Origin (или список через запятую, или *); пусто — CORS выключен
-	LogLevel             string // debug | info | warn | error
-	EnablePprof          bool   // Включает /debug/pprof/* (только для отладки/профилирования)
+	APIToken             string        // Если задан, требуется для изменения стоп-листа (Bearer)
+	APITokenPrevious     string        // Предыдущий write-токен на время ротации; принимается наравне с APIToken
+	APIReadToken         string        // Если задан, GET стоп-листа требует Bearer read- или write-токен
+	APIReadTokenPrevious string        // Предыдущий read-токен на время ротации
+	CORSAllowedOrigin    string        // Origin (или список через запятую, или *); пусто — CORS выключен
+	LogLevel             string        // debug | info | warn | error
+	EnablePprof          bool          // Включает /debug/pprof/* (только для отладки/профилирования)
+	PeerURLs             []string      // Базовые URL остальных реплик для сетевого merge top-K
+	InternalToken        string        // Bearer-токен для /internal/top и запросов к пирам; пусто — без авторизации
+	MergeTimeout         time.Duration // Таймаут одного сетевого merge top-K
 }
 
 type KafkaConfig struct {
@@ -78,6 +81,9 @@ func Load() *Config {
 			CORSAllowedOrigin:    getEnv("CORS_ALLOWED_ORIGIN", "*"),
 			LogLevel:             getEnvNonEmpty("LOG_LEVEL", "info"),
 			EnablePprof:          getEnvBool("ENABLE_PPROF", false),
+			PeerURLs:             getEnvCSV("PEER_URLS", nil),
+			InternalToken:        getEnv("INTERNAL_TOKEN", ""),
+			MergeTimeout:         getEnvDuration("MERGE_TIMEOUT", 2*time.Second),
 		},
 		Kafka: KafkaConfig{
 			Brokers: getEnvCSV("KAFKA_BROKERS", []string{"localhost:9092"}),
@@ -129,6 +135,28 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("log level must be debug, info, warn or error, got %q", c.Server.LogLevel)
 	}
+	if c.Server.MergeTimeout <= 0 {
+		return fmt.Errorf("merge timeout must be positive, got %s", c.Server.MergeTimeout)
+	}
+	for _, raw := range c.Server.PeerURLs {
+		peer := strings.TrimSpace(raw)
+		u, err := url.Parse(peer)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("peer URL must be http(s)://host[:port], got %q", raw)
+		}
+	}
+	if strings.TrimSpace(c.Kafka.Topic) == "" {
+		return fmt.Errorf("kafka topic must not be empty")
+	}
+	if strings.TrimSpace(c.Kafka.Topic) != c.Kafka.Topic {
+		return fmt.Errorf("kafka topic must not contain surrounding whitespace, got %q", c.Kafka.Topic)
+	}
+	if strings.TrimSpace(c.Kafka.GroupID) == "" {
+		return fmt.Errorf("kafka group id must not be empty")
+	}
+	if strings.TrimSpace(c.Kafka.GroupID) != c.Kafka.GroupID {
+		return fmt.Errorf("kafka group id must not contain surrounding whitespace, got %q", c.Kafka.GroupID)
+	}
 	if len(c.Kafka.Brokers) == 0 {
 		return fmt.Errorf("kafka brokers must not be empty")
 	}
@@ -154,6 +182,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Kafka.DLQTopic != "" && strings.TrimSpace(c.Kafka.DLQTopic) != c.Kafka.DLQTopic {
 		return fmt.Errorf("kafka DLQ topic must not contain surrounding whitespace, got %q", c.Kafka.DLQTopic)
+	}
+	if c.Kafka.DLQTopic != "" && c.Kafka.DLQTopic == c.Kafka.Topic {
+		return fmt.Errorf("kafka DLQ topic must differ from source topic %q", c.Kafka.Topic)
 	}
 	if c.Storage.BucketSize < time.Second || c.Storage.BucketSize%time.Second != 0 {
 		return fmt.Errorf("storage bucket size must be a whole number of seconds, got %s", c.Storage.BucketSize)

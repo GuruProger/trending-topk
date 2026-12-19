@@ -193,13 +193,14 @@ var DedupCacheMissesTotal = promauto.NewCounter(
 	},
 )
 
-// KafkaConsumerLagMessages — суммарный lag consumer group по партициям (сообщения).
-// Источник: kafka.Reader.Stats().Lag; обновляется периодически.
+// KafkaConsumerLagMessages — оценка fetch lag reader'а в сообщениях.
+// Источник: kafka.Reader.Stats().Lag (для group-reader это lag последней
+// полученной партиции, а не сумма по consumer group); обновляется периодически.
 var KafkaConsumerLagMessages = promauto.NewGauge(
 	prometheus.GaugeOpts{
 		Namespace: "trending",
 		Name:      "kafka_consumer_lag_messages",
-		Help:      "Current consumer lag in messages reported by the Kafka reader",
+		Help:      "Estimated fetch lag in messages reported by the Kafka reader (last fetched partition for group readers)",
 	},
 )
 
@@ -285,5 +286,44 @@ var DedupErrorsTotal = promauto.NewCounter(
 		Namespace: "trending",
 		Name:      "dedup_errors_total",
 		Help:      "Total number of errors from the external event deduplication store",
+	},
+)
+
+// MergeRequestsTotal считает запросы к репликам-пирам для сетевого merge top-K.
+var MergeRequestsTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "merge_requests_total",
+		Help:      "Total number of peer top-K merge requests by peer and status",
+	},
+	[]string{"peer", "status"},
+)
+
+// MergePeerUp отражает результат последнего запроса к пиру (1 — успех, 0 — ошибка).
+var MergePeerUp = promauto.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "merge_peer_up",
+		Help:      "Whether the last top-K merge request to a peer replica succeeded (1) or failed (0)",
+	},
+	[]string{"peer"},
+)
+
+// MergePartialResultsTotal считает глобальные top-K, собранные с частичными ошибками пиров.
+var MergePartialResultsTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "merge_partial_results_total",
+		Help:      "Total number of global top-K responses served with partial peer results",
+	},
+)
+
+// MergeDurationSeconds — длительность сетевого merge top-K (включая локальный вклад).
+var MergeDurationSeconds = promauto.NewHistogram(
+	prometheus.HistogramOpts{
+		Namespace: "trending",
+		Name:      "merge_duration_seconds",
+		Help:      "Duration of global top-K merge across replicas",
+		Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
 	},
 )

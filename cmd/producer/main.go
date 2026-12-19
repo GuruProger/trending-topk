@@ -50,7 +50,7 @@ func run() (err error) {
 	writer := &kafka.Writer{
 		Addr:         kafka.TCP(cfg.Kafka.Brokers...),
 		Topic:        cfg.Kafka.Topic,
-		Balancer:     &kafka.LeastBytes{},
+		Balancer:     &kafka.Hash{}, // hash(Message.Key=query): один query всегда в одной партиции
 		BatchTimeout: 10 * time.Millisecond,
 		BatchSize:    100,
 		RequiredAcks: kafka.RequireOne,
@@ -253,7 +253,7 @@ func sendBatch(writer messageWriter, events []models.SearchEvent) error {
 			"user_id", event.UserID,
 			"query", event.Query,
 		)
-		messages = append(messages, kafka.Message{Value: data})
+		messages = append(messages, kafka.Message{Key: []byte(event.Query), Value: data})
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)

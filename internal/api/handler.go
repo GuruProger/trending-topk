@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"log/slog"
@@ -12,10 +13,17 @@ import (
 	"github.com/GuruProger/trending-topk/internal/storage"
 )
 
+// GlobalTopProvider объединяет локальный top-K с репликами кластера.
+type GlobalTopProvider interface {
+	GetTopEntries(ctx context.Context, limit int) ([]storage.QueryCount, bool)
+}
+
 type Handler struct {
-	storage     storage.TrendingStorage
-	writeTokens []string
-	readTokens  []string
+	storage       storage.TrendingStorage
+	writeTokens   []string
+	readTokens    []string
+	globalTop     GlobalTopProvider
+	internalToken string
 }
 
 // Option настраивает Handler.
@@ -44,6 +52,22 @@ func WithReadTokenRotation(current, previous string) Option {
 	}
 }
 
+// WithGlobalTop включает сетевой/глобальный top-K (несколько реплик).
+// Без опции GET /api/v1/trending читает локальное хранилище процесса.
+func WithGlobalTop(provider GlobalTopProvider) Option {
+	return func(h *Handler) {
+		h.globalTop = provider
+	}
+}
+
+// WithInternalToken защищает /internal/top Bearer-токеном.
+// Пустой токен оставляет внутренний эндпоинт без авторизации.
+func WithInternalToken(token string) Option {
+	return func(h *Handler) {
+		h.internalToken = strings.TrimSpace(token)
+	}
+}
+
 func compactTokens(tokens ...string) []string {
 	result := make([]string, 0, len(tokens))
 	for _, token := range tokens {
@@ -64,6 +88,7 @@ func NewHandler(store storage.TrendingStorage, opts ...Option) *Handler {
 
 func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/api/v1/trending", h.getTrending)
+	r.Get("/internal/top", h.internalAuth(h.getInternalTop))
 	r.Get("/health", h.healthCheck)
 	r.Get("/openapi.yaml", h.getOpenAPI)
 
