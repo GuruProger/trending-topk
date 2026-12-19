@@ -17,6 +17,9 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      # DLQ хранит исходный payload в base64 (+33%): broker принимает до 4MB,
+      # а исходный топик ограничен 1MB, чтобы poison всегда помещался в DLQ.
+      KAFKA_MESSAGE_MAX_BYTES: 4194304
       CLUSTER_ID: 'trending-topk-cluster'
     healthcheck:
       test: ["CMD-SHELL", "nc -z localhost 9092 || exit 1"]
@@ -35,14 +38,21 @@ services:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-ec"]
     environment:
-      KAFKA_PARTITIONS: ${KAFKA_PARTITIONS:-1}
+      KAFKA_PARTITIONS: ${KAFKA_PARTITIONS:-4}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-search_events_dlq}
     command:
       - |
-        for topic in search_events search_events_dlq; do
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 \
+          --create --if-not-exists --topic "$${KAFKA_TOPIC:-search_events}" \
+          --partitions "$${KAFKA_PARTITIONS:-4}" --replication-factor 1 \
+          --config max.message.bytes=1048588
+        if [ -n "$${KAFKA_DLQ_TOPIC:-}" ] && [ "$${KAFKA_DLQ_TOPIC:-}" != "$${KAFKA_TOPIC:-search_events}" ]; then
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 \
-            --create --if-not-exists --topic "$$topic" \
-            --partitions "$${KAFKA_PARTITIONS:-1}" --replication-factor 1
-        done
+            --create --if-not-exists --topic "$$KAFKA_DLQ_TOPIC" \
+            --partitions "$${KAFKA_PARTITIONS:-4}" --replication-factor 1 \
+            --config max.message.bytes=4194304
+        fi
     restart: "no"
 
   redis:
@@ -74,6 +84,9 @@ services:
       CORS_ALLOWED_ORIGIN: ${CORS_ALLOWED_ORIGIN:-*}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       ENABLE_PPROF: ${ENABLE_PPROF:-false}
+      PEER_URLS: ${PEER_URLS:-}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-}
+      MERGE_TIMEOUT: ${MERGE_TIMEOUT:-2s}
       KAFKA_BROKERS: kafka:29092
       KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
       KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-trending_service}

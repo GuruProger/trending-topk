@@ -112,8 +112,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Большой consumer lag в сообщениях"
-          description: "Суммарный lag consumer group превышает 10000 сообщений последние 5 минут (текущее значение: {{ $value }})."
+          summary: "Высокая оценка fetch lag Kafka reader'а"
+          description: "Оценка lag (kafka-go Reader.Stats().Lag, последняя полученная партиция) превышает 10000 сообщений последние 5 минут (текущее значение: {{ $value }}). Это индикатор, а не точный суммарный lag группы — смотрите также TrendingKafkaLagHigh и TrendingKafkaQueueSaturated."
 
       - alert: TrendingKafkaQueueSaturated
         expr: |
@@ -128,3 +128,20 @@ groups:
         annotations:
           summary: "Очередь Kafka reader переполнена"
           description: "Внутренняя очередь reader'а заполнена более чем на 80% последние 5 минут (текущее значение: {{ $value | humanizePercentage }}). Consumer не успевает обрабатывать поток."
+      - alert: TrendingMergePeerDown
+        expr: max by (peer) (trending_merge_peer_up) == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Реплика-пир недоступна для merge top-K"
+          description: "Запросы к /internal/top пира {{ $labels.peer }} падают более 2 минут: глобальный top-K отдаётся частичным (partial), если пир не восстановится."
+
+      - alert: TrendingMergePartialResults
+        expr: increase(trending_merge_partial_results_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API отдаёт частичный глобальный top-K"
+          description: "Хотя бы один пир не ответил при merge top-K за последние 5 минут ({{ $value }} запросов). Проверьте TrendingMergePeerDown и сеть между репликами."

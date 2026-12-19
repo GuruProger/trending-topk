@@ -1,0 +1,69 @@
+# Override для проверки горизонтального масштабирования: две реплики app-a/app-b
+# в одном consumer group, Kafka-топик с KAFKA_PARTITIONS (по умолчанию 4) партициями
+# и hash(query) ключом, сетевой merge top-K через /internal/top.
+# Запуск: KAFKA_PARTITIONS=4 INTERNAL_TOKEN=secret docker compose \
+#   -f docker-compose.yml -f docker-compose.cluster.yml up -d --build app-a app-b
+x-cluster-env: &cluster-env
+  SERVER_PORT: "8080"
+  API_TOKEN: ${API_TOKEN:-}
+  API_TOKEN_PREVIOUS: ${API_TOKEN_PREVIOUS:-}
+  API_READ_TOKEN: ${API_READ_TOKEN:-}
+  API_READ_TOKEN_PREVIOUS: ${API_READ_TOKEN_PREVIOUS:-}
+  CORS_ALLOWED_ORIGIN: ${CORS_ALLOWED_ORIGIN:-*}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  ENABLE_PPROF: ${ENABLE_PPROF:-false}
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-}
+  MERGE_TIMEOUT: ${MERGE_TIMEOUT:-2s}
+  KAFKA_BROKERS: kafka:29092
+  KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
+  KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-trending_service}
+  KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-search_events_dlq}
+  CONSUMER_DEDUP_CACHE_SIZE: ${CONSUMER_DEDUP_CACHE_SIZE:-100000}
+  CONSUMER_DEDUP_TTL: ${CONSUMER_DEDUP_TTL:-1h}
+  STORAGE_WINDOW_SIZE: ${STORAGE_WINDOW_SIZE:-5m}
+  STORAGE_BUCKET_SIZE: ${STORAGE_BUCKET_SIZE:-1s}
+  STORAGE_CACHE_TTL: ${STORAGE_CACHE_TTL:-500ms}
+  STORAGE_MAX_QUERY_LENGTH: ${STORAGE_MAX_QUERY_LENGTH:-256}
+  STORAGE_MAX_UNIQUE_QUERIES: ${STORAGE_MAX_UNIQUE_QUERIES:-100000}
+  STORAGE_SHARDS: ${STORAGE_SHARDS:-4}
+  ANTIBOT_CACHE_SIZE: ${ANTIBOT_CACHE_SIZE:-100000}
+  ANTIBOT_MAX_TOKENS: ${ANTIBOT_MAX_TOKENS:-3}
+  ANTIBOT_REFILL_INTERVAL: ${ANTIBOT_REFILL_INTERVAL:-2s}
+  ANTIBOT_TTL: ${ANTIBOT_TTL:-5m}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-trending-topk}
+  REDIS_STOPLIST_SYNC_INTERVAL: ${REDIS_STOPLIST_SYNC_INTERVAL:-1s}
+  OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-trending-topk}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_TRACES_SAMPLE_RATIO: ${OTEL_TRACES_SAMPLE_RATIO:-1}
+
+x-cluster-app: &cluster-app
+  build:
+    context: .
+    dockerfile: Dockerfile
+  environment: *cluster-env
+  depends_on:
+    kafka:
+      condition: service_healthy
+    kafka-init:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  app-a:
+    <<: *cluster-app
+    ports:
+      - "18080:8080"
+    environment:
+      <<: *cluster-env
+      PEER_URLS: http://app-b:8080
+
+  app-b:
+    <<: *cluster-app
+    ports:
+      - "18081:8080"
+    environment:
+      <<: *cluster-env
+      PEER_URLS: http://app-a:8080

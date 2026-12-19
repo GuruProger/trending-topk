@@ -119,3 +119,56 @@ jobs:
       - name: Stop stack
         if: always()
         run: docker compose down -v
+
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      KAFKA_PARTITIONS: "4"
+      INTERNAL_TOKEN: cluster-internal-token
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Validate cluster compose config
+        run: docker compose -f docker-compose.yml -f docker-compose.cluster.yml config --quiet
+
+      - name: Start Kafka, Redis and two app replicas
+        run: docker compose -f docker-compose.yml -f docker-compose.cluster.yml up -d --build kafka kafka-init redis app-a app-b
+
+      - name: Wait for both replicas
+        run: |
+          for url in http://localhost:18080 http://localhost:18081; do
+            ready=0
+            for i in $(seq 1 90); do
+              if curl -fsS "$url/health" >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ready" != "1" ]; then
+              docker compose -f docker-compose.yml -f docker-compose.cluster.yml logs --no-color --tail=200
+              exit 1
+            fi
+          done
+
+      - name: Multi-replica merge integration test
+        run: go test -tags=integration -count=1 -v -run TestMultiReplicaMerge ./internal/integration
+        env:
+          CLUSTER_REPLICA_URLS: http://localhost:18080,http://localhost:18081
+          INTERNAL_TOKEN: cluster-internal-token
+          KAFKA_BROKERS: localhost:9092
+          KAFKA_TOPIC: search_events
+
+      - name: Show cluster logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.cluster.yml logs --no-color --tail=200
+
+      - name: Stop cluster
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.cluster.yml down -v

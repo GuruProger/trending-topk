@@ -11,7 +11,7 @@ LOADGEN_TOPIC ?= search_events
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build run producer test test-race bench test-fuzz lint fmt fmt-check ci docker-up docker-down demo loadgen loadtest test-integration smoke clean
+.PHONY: help build run producer test test-race bench test-fuzz lint fmt fmt-check ci docker-up docker-down cluster-up cluster-down demo loadgen loadtest test-integration smoke clean
 
 help: ## Показать доступные команды
 	@awk 'BEGIN {FS = ":.*## "}; /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -63,6 +63,12 @@ docker-up: ## Поднять весь стек в Docker
 
 docker-down: ## Остановить Docker-стек
 	docker compose down
+
+cluster-up: ## Поднять 2 реплики app-a/app-b + Kafka(4 partitions) + Redis
+	docker compose -f docker-compose.yml -f docker-compose.cluster.yml up -d --build kafka kafka-init redis app-a app-b
+
+cluster-down: ## Остановить cluster-стек и удалить volumes
+	docker compose -f docker-compose.yml -f docker-compose.cluster.yml down -v
 
 demo: ## Отправить демо-события в Kafka
 	docker compose --profile demo run --rm producer
