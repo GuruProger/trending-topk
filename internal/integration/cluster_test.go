@@ -30,8 +30,9 @@ type internalTop struct {
 
 // TestMultiReplicaMerge проверяет горизонтальное масштабирование: две реплики
 // в одном consumer group делят партиции Kafka (hash(query)), каждая считает
-// локальный top-K, а API через /internal/top собирает глобальный merge.
-// Запускается только при заданном CLUSTER_REPLICA_URLS (см. docker-compose.cluster.yml).
+// локальный top-K, а API через internal-listener /internal/top собирает глобальный merge.
+// Запускается только при заданных CLUSTER_REPLICA_URLS (публичные URL) и
+// CLUSTER_INTERNAL_URLS (internal-listener URL в том же порядке; см. docker-compose.cluster.yml).
 func TestMultiReplicaMerge(t *testing.T) {
 	rawReplicas := strings.TrimSpace(os.Getenv("CLUSTER_REPLICA_URLS"))
 	if rawReplicas == "" {
@@ -39,6 +40,17 @@ func TestMultiReplicaMerge(t *testing.T) {
 	}
 	replicas := splitNonEmpty(rawReplicas)
 	require.GreaterOrEqual(t, len(replicas), 2, "нужны минимум две реплики")
+
+	rawInternal := strings.TrimSpace(os.Getenv("CLUSTER_INTERNAL_URLS"))
+	if rawInternal == "" {
+		t.Fatalf("CLUSTER_INTERNAL_URLS не задан: нужны internal URL реплик в том же порядке, что и CLUSTER_REPLICA_URLS")
+	}
+	internalURLs := splitNonEmpty(rawInternal)
+	if rawParts := strings.Split(rawInternal, ","); len(rawParts) != len(replicas) || len(internalURLs) != len(replicas) {
+		t.Fatalf("CLUSTER_INTERNAL_URLS содержит %d элементов (%d непустых URL), а CLUSTER_REPLICA_URLS — %d: списки должны совпадать по количеству и порядку",
+			len(rawParts), len(internalURLs), len(replicas))
+	}
+
 	token := os.Getenv("INTERNAL_TOKEN")
 	brokers := kafkaBrokers()
 	topic := envOr("KAFKA_TOPIC", "search_events")
@@ -48,11 +60,20 @@ func TestMultiReplicaMerge(t *testing.T) {
 		waitForHealth(t, client, replica)
 	}
 
-	// Если включён INTERNAL_TOKEN, /internal/top без токена обязан вернуть 401.
+	// Публичный listener не должен обслуживать internal endpoint.
+	for _, replica := range replicas {
+		status, body, err := httpGet(client, replica+"/internal/top")
+		require.NoError(t, err, "GET /internal/top на публичном URL %s", replica)
+		require.Equal(t, http.StatusNotFound, status,
+			"публичный порт реплики %s не должен обслуживать /internal/top; тело: %s",
+			replica, strings.TrimSpace(string(body)))
+	}
+
+	// Если включён INTERNAL_TOKEN, internal /internal/top без токена обязан вернуть 401.
 	if token != "" {
-		status, _, err := httpGet(client, replicas[0]+"/internal/top")
+		status, _, err := httpGet(client, internalURLs[0]+"/internal/top")
 		require.NoError(t, err)
-		require.Equal(t, http.StatusUnauthorized, status, "внутренний endpoint должен требовать токен")
+		require.Equal(t, http.StatusUnauthorized, status, "internal endpoint должен требовать токен")
 	}
 
 	// Даём consumer'ам время войти в группу и получить назначения партиций.
@@ -93,12 +114,13 @@ func TestMultiReplicaMerge(t *testing.T) {
 	require.NoError(t, writer.WriteMessages(writeCtx, messages...))
 	t.Logf("отправлено %d событий по %d запросам (hash(query) партиционирование)", len(messages), len(expected))
 
-	// Ждём, пока сумма локальных top-K реплик сойдётся с ожидаемыми счётчиками.
-	localPerReplica := waitForClusterCounts(t, client, replicas, token, runID, expected)
+	// Ждём, пока сумма локальных top-K реплик (снятых с internal URL) сойдётся
+	// с ожидаемыми счётчиками.
+	localPerReplica := waitForClusterCounts(t, client, internalURLs, token, runID, expected)
 
 	// Каждая реплика должна владеть хотя бы частью запросов (партиции распределены).
 	for i, entries := range localPerReplica {
-		assert.NotEmpty(t, entries, "реплика %s не обработала ни одного запроса", replicas[i])
+		assert.NotEmpty(t, entries, "реплика %s (internal %s) не обработала ни одного запроса", replicas[i], internalURLs[i])
 	}
 
 	// Запросы одного query не должны одновременно присутствовать в обеих репликах.
@@ -120,7 +142,7 @@ func TestMultiReplicaMerge(t *testing.T) {
 		got := fetchGlobalQueries(t, client, replica, runID, 100)
 		require.Equal(t, expectedOrder, got, "реплика %s вернула неверный глобальный top", replica)
 	}
-	t.Logf("глобальный merge совпал на %d репликах: %d запросов, порядок count desc/query asc", len(replicas), len(expected))
+	t.Logf("глобальный merge совпал на %d репликах (public URL): %d запросов, порядок count desc/query asc", len(replicas), len(expected))
 }
 
 func splitNonEmpty(raw string) []string {
@@ -165,16 +187,16 @@ func fetchInternalTop(client *http.Client, baseURL, token, runID string, limit i
 	return filtered, nil
 }
 
-func waitForClusterCounts(t *testing.T, client *http.Client, replicas []string, token, runID string, expected map[string]int) [][]storage.QueryCount {
+func waitForClusterCounts(t *testing.T, client *http.Client, internalURLs []string, token, runID string, expected map[string]int) [][]storage.QueryCount {
 	t.Helper()
 	deadline := time.Now().Add(trendingTimeout)
 	var lastErr error
 	for {
-		snapshot := make([][]storage.QueryCount, len(replicas))
+		snapshot := make([][]storage.QueryCount, len(internalURLs))
 		totals := make(map[string]int)
 		ok := true
-		for i, replica := range replicas {
-			entries, err := fetchInternalTop(client, replica, token, runID, 1000)
+		for i, internalURL := range internalURLs {
+			entries, err := fetchInternalTop(client, internalURL, token, runID, 1000)
 			if err != nil {
 				lastErr = err
 				ok = false

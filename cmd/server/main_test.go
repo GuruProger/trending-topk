@@ -70,10 +70,12 @@ func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 	return &config.Config{
 		Server: config.ServerConfig{
-			Port:              "8080",
-			CORSAllowedOrigin: "*",
-			LogLevel:          "error",
-			MergeTimeout:      2 * time.Second,
+			Port:                "8080",
+			CORSAllowedOrigin:   "*",
+			LogLevel:            "error",
+			MergeTimeout:        2 * time.Second,
+			RateLimitBurst:      200,
+			RateLimitMaxClients: 10000,
 		},
 		Kafka: config.KafkaConfig{
 			Brokers:        []string{"localhost:9092"},

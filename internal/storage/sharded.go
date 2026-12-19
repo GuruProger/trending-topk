@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"sort"
 	"sync"
 	"time"
@@ -156,4 +157,13 @@ func (s *ShardedStorage) GetTopEntries(limit int) []QueryCount {
 // GetStopList возвращает общий для всех шардов стоп-лист.
 func (s *ShardedStorage) GetStopList() StopListStore {
 	return s.stopList
+}
+
+// Ready проверяет доступность внешних зависимостей (Redis) для /ready.
+// В локальном режиме зависимостей нет — всегда готов.
+func (s *ShardedStorage) Ready(ctx context.Context) error {
+	if p, ok := s.stopList.(interface{ Ping(context.Context) error }); ok {
+		return p.Ping(ctx)
+	}
+	return nil
 }

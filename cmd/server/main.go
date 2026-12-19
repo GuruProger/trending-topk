@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -299,12 +300,32 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 	r.Use(api.Recoverer(logger))
 	r.Use(api.CORS(cfg.Server.CORSAllowedOrigin))
 	r.Use(api.MetricsMiddleware)
+	if cfg.Server.RateLimitRPS > 0 {
+		r.Use(api.RateLimit(api.RateLimitConfig{
+			RPS:        cfg.Server.RateLimitRPS,
+			Burst:      cfg.Server.RateLimitBurst,
+			MaxClients: cfg.Server.RateLimitMaxClients,
+		}))
+		logger.Info("rate limiting API включён",
+			"rps", cfg.Server.RateLimitRPS, "burst", cfg.Server.RateLimitBurst,
+			"max_clients", cfg.Server.RateLimitMaxClients)
+	}
 	r.Use(middleware.Timeout(10 * time.Second))
 
+	peerClient, err := buildPeerHTTPClient(
+		cfg.Server.InternalTLSCertFile,
+		cfg.Server.InternalTLSKeyFile,
+		cfg.Server.InternalTLSClientCA,
+		cfg.Server.MergeTimeout,
+	)
+	if err != nil {
+		return fmt.Errorf("TLS клиента для пиров: %w", err)
+	}
 	merger := cluster.NewMerger(store, cluster.Options{
 		Peers:   cfg.Server.PeerURLs,
 		Timeout: cfg.Server.MergeTimeout,
 		Token:   cfg.Server.InternalToken,
+		Client:  peerClient,
 	})
 	if merger.PeerCount() > 0 {
 		logger.Info("горизонтальный merge top-K включён",
@@ -314,6 +335,9 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 		api.WithAPITokenRotation(cfg.Server.APIToken, cfg.Server.APITokenPrevious),
 		api.WithReadTokenRotation(cfg.Server.APIReadToken, cfg.Server.APIReadTokenPrevious),
 		api.WithInternalToken(cfg.Server.InternalToken),
+	}
+	if readyStore, ok := store.(interface{ Ready(context.Context) error }); ok {
+		handlerOpts = append(handlerOpts, api.WithReadinessCheck(readyStore.Ready))
 	}
 	if merger.PeerCount() > 0 {
 		handlerOpts = append(handlerOpts, api.WithGlobalTop(merger))
@@ -345,6 +369,49 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 		return fmt.Errorf("HTTP сервер: %w", err)
 	}
 
+	// Отдельный internal-listener для /internal/top (и /health): публичный
+	// порт его не обслуживает. Опционально TLS/mTLS через INTERNAL_TLS_*.
+	var (
+		internalLn     net.Listener
+		internalServer *http.Server
+	)
+	if cfg.Server.InternalPort != "" {
+		internalTLS, tlsErr := buildInternalServerTLSConfig(
+			cfg.Server.InternalTLSCertFile,
+			cfg.Server.InternalTLSKeyFile,
+			cfg.Server.InternalTLSClientCA,
+		)
+		if tlsErr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("TLS internal-listener: %w", tlsErr)
+		}
+		internalLn, err = deps.listen("tcp", ":"+cfg.Server.InternalPort)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("internal HTTP сервер: %w", err)
+		}
+		if internalTLS != nil {
+			internalLn = tls.NewListener(internalLn, internalTLS)
+		}
+		ir := chi.NewRouter()
+		ir.Use(api.RequestID)
+		ir.Use(api.RequestLogger(logger))
+		ir.Use(api.Recoverer(logger))
+		ir.Use(middleware.Timeout(5 * time.Second))
+		handler.RegisterInternalRoutes(ir)
+		internalServer = &http.Server{
+			Addr:              ":" + cfg.Server.InternalPort,
+			Handler:           ir,
+			ReadTimeout:       5 * time.Second,
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		logger.Info("internal HTTP сервер настроен",
+			"port", cfg.Server.InternalPort, "tls", internalTLS != nil,
+			"mtls", cfg.Server.InternalTLSClientCA != "")
+	}
+
 	runner := deps.newConsumer(cfg, store)
 
 	consumerCtx, cancelConsumer := context.WithCancel(ctx)
@@ -366,15 +433,29 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 
 	// Ошибку HTTP-сервера возвращаем из run(), а не роняем процесс из горутины,
 	// чтобы успеть корректно остановить consumer.
-	serverErr := make(chan error, 1)
+	type serveResult struct {
+		name string
+		err  error
+	}
+	serverErr := make(chan serveResult, 2)
 	go func() {
 		logger.Info("HTTP сервер запущен", "port", cfg.Server.Port)
 		err := server.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
-		serverErr <- err
+		serverErr <- serveResult{name: "HTTP сервер", err: err}
 	}()
+	if internalServer != nil {
+		go func() {
+			logger.Info("internal HTTP сервер запущен", "port", cfg.Server.InternalPort)
+			err := internalServer.Serve(internalLn)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			serverErr <- serveResult{name: "internal HTTP сервер", err: err}
+		}()
+	}
 
 	var runErr error
 	consumerExited := false
@@ -399,13 +480,13 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("получен сигнал завершения, начинаем graceful shutdown")
-	case err := <-serverErr:
-		if err != nil {
-			runErr = fmt.Errorf("HTTP сервер: %w", err)
+	case res := <-serverErr:
+		if res.err != nil {
+			runErr = fmt.Errorf("%s: %w", res.name, res.err)
 		} else {
-			runErr = errors.New("HTTP сервер неожиданно остановлен")
+			runErr = errors.New(res.name + " неожиданно остановлен")
 		}
-		logger.Error("HTTP сервер завершился", "error", runErr)
+		logger.Error("HTTP сервер завершился", "name", res.name, "error", runErr)
 	case err := <-consumerDone:
 		consumerExited = true
 		handleConsumerResult(err)
@@ -418,14 +499,22 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 	defer shutdownCancel()
 
 	var (
-		shutdownErr error
-		wg          sync.WaitGroup
+		shutdownErr         error
+		internalShutdownErr error
+		wg                  sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		shutdownErr = server.Shutdown(shutdownCtx)
 	}()
+	if internalServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			internalShutdownErr = internalServer.Shutdown(shutdownCtx)
+		}()
+	}
 
 	if !consumerExited {
 		select {
@@ -459,6 +548,12 @@ func run(ctx context.Context, cfg *config.Config, deps appDeps) error {
 		logger.Error("ошибка остановки HTTP сервера", "error", shutdownErr)
 		if runErr == nil {
 			runErr = fmt.Errorf("HTTP shutdown: %w", shutdownErr)
+		}
+	}
+	if internalShutdownErr != nil {
+		logger.Error("ошибка остановки internal HTTP сервера", "error", internalShutdownErr)
+		if runErr == nil {
+			runErr = fmt.Errorf("internal HTTP shutdown: %w", internalShutdownErr)
 		}
 	}
 

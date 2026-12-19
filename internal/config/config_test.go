@@ -22,6 +22,10 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.Empty(t, cfg.Server.PeerURLs)
 	assert.Empty(t, cfg.Server.InternalToken)
 	assert.Equal(t, 2*time.Second, cfg.Server.MergeTimeout)
+	assert.Equal(t, "8081", cfg.Server.InternalPort)
+	assert.Zero(t, cfg.Server.RateLimitRPS)
+	assert.Equal(t, 200, cfg.Server.RateLimitBurst)
+	assert.Equal(t, 10000, cfg.Server.RateLimitMaxClients)
 	assert.Equal(t, []string{"localhost:9092"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 100000, cfg.Kafka.DedupCacheSize)
 	assert.Equal(t, time.Hour, cfg.Kafka.DedupTTL)
@@ -61,6 +65,13 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	t.Setenv("PEER_URLS", "http://app-a:8080, http://app-b:8080/")
 	t.Setenv("INTERNAL_TOKEN", "internal-secret")
 	t.Setenv("MERGE_TIMEOUT", "750ms")
+	t.Setenv("INTERNAL_PORT", "8082")
+	t.Setenv("INTERNAL_TLS_CERT_FILE", "/etc/tls/server.crt")
+	t.Setenv("INTERNAL_TLS_KEY_FILE", "/etc/tls/server.key")
+	t.Setenv("INTERNAL_TLS_CA_FILE", "/etc/tls/ca.crt")
+	t.Setenv("API_RATE_LIMIT_RPS", "50")
+	t.Setenv("API_RATE_LIMIT_BURST", "100")
+	t.Setenv("API_RATE_LIMIT_MAX_CLIENTS", "5000")
 	t.Setenv("KAFKA_BROKERS", " kafka-1:9092, kafka-2:9093 , ")
 	t.Setenv("STORAGE_WINDOW_SIZE", "10m")
 	t.Setenv("STORAGE_BUCKET_SIZE", "2s")
@@ -99,6 +110,13 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	assert.Equal(t, []string{"http://app-a:8080", "http://app-b:8080/"}, cfg.Server.PeerURLs)
 	assert.Equal(t, "internal-secret", cfg.Server.InternalToken)
 	assert.Equal(t, 750*time.Millisecond, cfg.Server.MergeTimeout)
+	assert.Equal(t, "8082", cfg.Server.InternalPort)
+	assert.Equal(t, "/etc/tls/server.crt", cfg.Server.InternalTLSCertFile)
+	assert.Equal(t, "/etc/tls/server.key", cfg.Server.InternalTLSKeyFile)
+	assert.Equal(t, "/etc/tls/ca.crt", cfg.Server.InternalTLSClientCA)
+	assert.Equal(t, 50.0, cfg.Server.RateLimitRPS)
+	assert.Equal(t, 100, cfg.Server.RateLimitBurst)
+	assert.Equal(t, 5000, cfg.Server.RateLimitMaxClients)
 	assert.Equal(t, []string{"kafka-1:9092", "kafka-2:9093"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 10*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, 2*time.Second, cfg.Storage.BucketSize)
@@ -157,6 +175,10 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	assert.False(t, cfg.Server.EnablePprof)
 	assert.Empty(t, cfg.Server.PeerURLs)
 	assert.Equal(t, 2*time.Second, cfg.Server.MergeTimeout)
+	assert.Equal(t, "8081", cfg.Server.InternalPort)
+	assert.Zero(t, cfg.Server.RateLimitRPS)
+	assert.Equal(t, 200, cfg.Server.RateLimitBurst)
+	assert.Equal(t, 10000, cfg.Server.RateLimitMaxClients)
 	assert.Equal(t, []string{"localhost:9092"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, time.Second, cfg.Storage.BucketSize)
@@ -209,10 +231,12 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 	valid := func() *Config {
 		return &Config{
 			Server: ServerConfig{
-				Port:              "8080",
-				CORSAllowedOrigin: "*",
-				LogLevel:          "info",
-				MergeTimeout:      2 * time.Second,
+				Port:                "8080",
+				CORSAllowedOrigin:   "*",
+				LogLevel:            "info",
+				MergeTimeout:        2 * time.Second,
+				RateLimitBurst:      200,
+				RateLimitMaxClients: 10000,
 			},
 			Kafka: KafkaConfig{
 				Brokers:        []string{"localhost:9092", "kafka-2:9093"},
@@ -310,6 +334,18 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 		{"snapshot interval negative", func(c *Config) { c.Storage.SnapshotInterval = -time.Second }},
 		{"snapshot ttl not greater than interval", func(c *Config) { c.Storage.SnapshotTTL = 10 * time.Second }},
 		{"empty replica id", func(c *Config) { c.Storage.ReplicaID = "  " }},
+		{"internal port equals public", func(c *Config) { c.Server.InternalPort = "8080" }},
+		{"internal port invalid", func(c *Config) { c.Server.InternalPort = "0" }},
+		{"internal tls cert without key", func(c *Config) { c.Server.InternalTLSCertFile = "/tmp/cert" }},
+		{"internal tls without internal port", func(c *Config) {
+			c.Server.InternalPort = ""
+			c.Server.InternalTLSCertFile = "/tmp/cert"
+			c.Server.InternalTLSKeyFile = "/tmp/key"
+		}},
+		{"internal mtls ca without tls", func(c *Config) { c.Server.InternalTLSClientCA = "/tmp/ca" }},
+		{"negative rate limit", func(c *Config) { c.Server.RateLimitRPS = -1 }},
+		{"zero rate limit burst", func(c *Config) { c.Server.RateLimitBurst = 0 }},
+		{"zero rate limit max clients", func(c *Config) { c.Server.RateLimitMaxClients = 0 }},
 	}
 
 	for _, tc := range cases {

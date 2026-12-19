@@ -78,6 +78,13 @@ func NewRedisStopList(client *redis.Client, prefix string, syncInterval time.Dur
 	return s
 }
 
+// Ping проверяет доступность Redis для readiness-пробы.
+func (s *RedisStopList) Ping(ctx context.Context) error {
+	opCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+	return s.client.Ping(opCtx).Err()
+}
+
 // IsBlocked проверяет слово по локальному снапшоту, обновляя его при устаревании.
 func (s *RedisStopList) IsBlocked(word string) bool {
 	s.ensureFresh()

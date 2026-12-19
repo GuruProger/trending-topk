@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -24,6 +25,7 @@ type Handler struct {
 	readTokens    []string
 	globalTop     GlobalTopProvider
 	internalToken string
+	readyCheck    func(context.Context) error
 }
 
 // Option настраивает Handler.
@@ -68,6 +70,14 @@ func WithInternalToken(token string) Option {
 	}
 }
 
+// WithReadinessCheck задаёт проверку готовности для GET /ready (например, ping Redis).
+// Пустая проверка означает: процесс запущен и готов обслуживать запросы.
+func WithReadinessCheck(check func(context.Context) error) Option {
+	return func(h *Handler) {
+		h.readyCheck = check
+	}
+}
+
 func compactTokens(tokens ...string) []string {
 	result := make([]string, 0, len(tokens))
 	for _, token := range tokens {
@@ -86,10 +96,13 @@ func NewHandler(store storage.TrendingStorage, opts ...Option) *Handler {
 	return h
 }
 
+// RegisterRoutes регистрирует публичные маршруты. Внутренний /internal/top
+// намеренно отсутствует на публичном порту — он регистрируется отдельным
+// internal-listener'ом через RegisterInternalRoutes.
 func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/api/v1/trending", h.getTrending)
-	r.Get("/internal/top", h.internalAuth(h.getInternalTop))
 	r.Get("/health", h.healthCheck)
+	r.Get("/ready", h.readyCheckHandler)
 	r.Get("/openapi.yaml", h.getOpenAPI)
 
 	// Регистрируем эндпоинты стоп-листа как со слешем на конце, так и без него.
@@ -100,10 +113,35 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	}
 }
 
+// RegisterInternalRoutes регистрирует служебные маршруты для отдельного
+// internal-listener'а: /internal/top (с Bearer-токеном) и /health.
+func (h *Handler) RegisterInternalRoutes(r chi.Router) {
+	r.Get("/internal/top", h.internalAuth(h.getInternalTop))
+	r.Get("/health", h.healthCheck)
+}
+
 func (h *Handler) healthCheck(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write([]byte("OK")); err != nil {
 		slog.Error("ошибка записи health check ответа", "error", err)
+	}
+}
+
+// readyCheckHandler проверяет готовность зависимостей (например, Redis).
+// 503 означает, что под не должен получать трафик от Service/Ingress.
+func (h *Handler) readyCheckHandler(w http.ResponseWriter, r *http.Request) {
+	if h.readyCheck != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := h.readyCheck(ctx); err != nil {
+			slog.Warn("readiness check не пройден", "error", err)
+			writeJSONError(w, r, http.StatusServiceUnavailable, "Not ready")
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write([]byte("OK")); err != nil {
+		slog.Error("ошибка записи ready ответа", "error", err)
 	}
 }
 

@@ -25,6 +25,7 @@ type internalTopResponse struct {
 func newRouterWithHandler(h *api.Handler) chi.Router {
 	r := chi.NewRouter()
 	h.RegisterRoutes(r)
+	h.RegisterInternalRoutes(r)
 	return r
 }
 

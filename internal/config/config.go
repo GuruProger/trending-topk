@@ -30,6 +30,13 @@ type ServerConfig struct {
 	PeerURLs             []string      // Базовые URL остальных реплик для сетевого merge top-K
 	InternalToken        string        // Bearer-токен для /internal/top и запросов к пирам; пусто — без авторизации
 	MergeTimeout         time.Duration // Таймаут одного сетевого merge top-K
+	InternalPort         string        // Отдельный порт internal-listener (/internal/top); пусто — выключен
+	InternalTLSCertFile  string        // TLS-сертификат internal-listener (PEM); пусто — HTTP
+	InternalTLSKeyFile   string        // TLS-ключ internal-listener (PEM)
+	InternalTLSClientCA  string        // CA для mTLS-клиентов internal-listener; пусто — без клиентских сертификатов
+	RateLimitRPS         float64       // Лимит запросов/с на клиента для /api/v1/*; 0 — выключен
+	RateLimitBurst       int           // Размер burst для rate limiter
+	RateLimitMaxClients  int           // Максимум ключей (клиентов) в rate limiter
 }
 
 type KafkaConfig struct {
@@ -87,6 +94,13 @@ func Load() *Config {
 			PeerURLs:             getEnvCSV("PEER_URLS", nil),
 			InternalToken:        getEnv("INTERNAL_TOKEN", ""),
 			MergeTimeout:         getEnvDuration("MERGE_TIMEOUT", 2*time.Second),
+			InternalPort:         getEnv("INTERNAL_PORT", "8081"),
+			InternalTLSCertFile:  getEnv("INTERNAL_TLS_CERT_FILE", ""),
+			InternalTLSKeyFile:   getEnv("INTERNAL_TLS_KEY_FILE", ""),
+			InternalTLSClientCA:  getEnv("INTERNAL_TLS_CA_FILE", ""),
+			RateLimitRPS:         getEnvFloatUnbounded("API_RATE_LIMIT_RPS", 0),
+			RateLimitBurst:       getEnvInt("API_RATE_LIMIT_BURST", 200),
+			RateLimitMaxClients:  getEnvInt("API_RATE_LIMIT_MAX_CLIENTS", 10000),
 		},
 		Kafka: KafkaConfig{
 			Brokers: getEnvCSV("KAFKA_BROKERS", []string{"localhost:9092"}),
@@ -143,6 +157,33 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.MergeTimeout <= 0 {
 		return fmt.Errorf("merge timeout must be positive, got %s", c.Server.MergeTimeout)
+	}
+	if c.Server.InternalPort != "" {
+		internalPort, err := strconv.Atoi(strings.TrimSpace(c.Server.InternalPort))
+		if err != nil || internalPort < 1 || internalPort > 65535 {
+			return fmt.Errorf("internal port must be a number in 1..65535 or empty, got %q", c.Server.InternalPort)
+		}
+		if strconv.Itoa(internalPort) == strings.TrimSpace(c.Server.Port) {
+			return fmt.Errorf("internal port must differ from server port %q", c.Server.Port)
+		}
+	}
+	if (c.Server.InternalTLSCertFile == "") != (c.Server.InternalTLSKeyFile == "") {
+		return fmt.Errorf("internal TLS cert and key must be set together")
+	}
+	if (c.Server.InternalTLSCertFile != "" || c.Server.InternalTLSKeyFile != "") && c.Server.InternalPort == "" {
+		return fmt.Errorf("internal TLS requires internal port")
+	}
+	if c.Server.InternalTLSClientCA != "" && c.Server.InternalTLSCertFile == "" {
+		return fmt.Errorf("internal mTLS client CA requires TLS cert and key")
+	}
+	if c.Server.RateLimitRPS < 0 {
+		return fmt.Errorf("rate limit RPS must not be negative, got %v", c.Server.RateLimitRPS)
+	}
+	if c.Server.RateLimitBurst <= 0 {
+		return fmt.Errorf("rate limit burst must be positive")
+	}
+	if c.Server.RateLimitMaxClients <= 0 {
+		return fmt.Errorf("rate limit max clients must be positive")
 	}
 	for _, raw := range c.Server.PeerURLs {
 		peer := strings.TrimSpace(raw)
@@ -323,6 +364,19 @@ func getEnvInt(key string, fallback int) int {
 	}
 	parsed, err := strconv.Atoi(value)
 	if err != nil || parsed <= 0 {
+		return fallback
+	}
+	return parsed
+}
+
+// getEnvFloatUnbounded читает неотрицательное число из env; при ошибке возвращает fallback.
+func getEnvFloatUnbounded(key string, fallback float64) float64 {
+	value, exists := os.LookupEnv(key)
+	if !exists {
+		return fallback
+	}
+	parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 {
 		return fallback
 	}
 	return parsed

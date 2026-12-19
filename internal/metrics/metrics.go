@@ -414,3 +414,12 @@ var WindowSnapshotSizeBytes = promauto.NewGauge(
 		Help:      "Size in bytes of the last serialized window snapshot",
 	},
 )
+
+// APIRequestsRateLimitedTotal — запросы, отклонённые rate limiter'ом (429).
+var APIRequestsRateLimitedTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "api_rate_limited_requests_total",
+		Help:      "Total number of API requests rejected by the rate limiter (HTTP 429)",
+	},
+)

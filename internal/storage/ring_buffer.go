@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -193,6 +194,14 @@ func (s *RingBufferStorage) Add(event models.SearchEvent) {
 // GetStopList возвращает стоп-лист для управления из API.
 func (s *RingBufferStorage) GetStopList() StopListStore {
 	return s.stopList
+}
+
+// Ready проверяет доступность внешних зависимостей (Redis) для /ready.
+func (s *RingBufferStorage) Ready(ctx context.Context) error {
+	if p, ok := s.stopList.(interface{ Ping(context.Context) error }); ok {
+		return p.Ping(ctx)
+	}
+	return nil
 }
 
 // stats возвращает текущие атомарные счётчики шарда для агрегации метрик.
