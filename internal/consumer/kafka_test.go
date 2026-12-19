@@ -244,12 +244,15 @@ type readStep struct {
 }
 
 type fakeReader struct {
-	mu     sync.Mutex
-	steps  []readStep
-	closed atomic.Bool
+	mu        sync.Mutex
+	steps     []readStep
+	commits   []kafka.Message
+	commitErr error
+	stats     kafka.ReaderStats
+	closed    atomic.Bool
 }
 
-func (f *fakeReader) ReadMessage(ctx context.Context) (kafka.Message, error) {
+func (f *fakeReader) FetchMessage(ctx context.Context) (kafka.Message, error) {
 	f.mu.Lock()
 	if len(f.steps) > 0 {
 		step := f.steps[0]
@@ -264,6 +267,28 @@ func (f *fakeReader) ReadMessage(ctx context.Context) (kafka.Message, error) {
 	f.mu.Unlock()
 	<-ctx.Done()
 	return kafka.Message{}, ctx.Err()
+}
+
+func (f *fakeReader) CommitMessages(_ context.Context, msgs ...kafka.Message) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.commitErr != nil {
+		return f.commitErr
+	}
+	f.commits = append(f.commits, msgs...)
+	return nil
+}
+
+func (f *fakeReader) Stats() kafka.ReaderStats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stats
+}
+
+func (f *fakeReader) commitSnapshot() []kafka.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]kafka.Message(nil), f.commits...)
 }
 
 func (f *fakeReader) Close() error {
@@ -298,6 +323,7 @@ func TestKafkaConsumer_StartProcessesMessagesAndStopsOnCancel(t *testing.T) {
 	events := store.snapshot()
 	require.Len(t, events, 1)
 	assert.Equal(t, "iphone", events[0].Query)
+	assert.Len(t, reader.commitSnapshot(), 2, "offset коммитится после каждого обработанного сообщения")
 }
 
 func TestKafkaConsumer_StopClosesReader(t *testing.T) {

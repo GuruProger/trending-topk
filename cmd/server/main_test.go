@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/GuruProger/trending-topk/internal/config"
+	"github.com/GuruProger/trending-topk/internal/consumer"
 	"github.com/GuruProger/trending-topk/internal/models"
 	"github.com/GuruProger/trending-topk/internal/observability"
 	"github.com/GuruProger/trending-topk/internal/storage"
@@ -79,6 +80,8 @@ func testConfig(t *testing.T) *config.Config {
 			GroupID:        "test-group",
 			StartOffset:    -2,
 			DedupCacheSize: 1000,
+			DedupTTL:       time.Hour,
+			DLQTopic:       "search_events_dlq",
 		},
 		Storage: config.StorageConfig{
 			WindowSize:                5 * time.Minute,
@@ -504,4 +507,29 @@ func TestRun_StorageInitError(t *testing.T) {
 	assert.ErrorIs(t, err, sentinel)
 	assert.Contains(t, err.Error(), "инициализация хранилища")
 	assert.False(t, listenCalled.Load())
+}
+
+func TestBuildConsumerOptions_WithRedisAndDLQ(t *testing.T) {
+	mr := miniredis.RunT(t)
+	cfg := testConfig(t)
+	cfg.Storage.RedisURL = "redis://" + mr.Addr() + "/0"
+	cfg.Storage.RedisKeyPrefix = "opt-prefix"
+	cfg.Kafka.DLQTopic = "dlq-topic"
+
+	opts := buildConsumerOptions(cfg, discardLogger())
+	assert.Len(t, opts, 3, "local dedup fallback + Redis dedup + DLQ")
+
+	store := storage.NewRingBufferStorage(5*time.Minute, time.Second)
+	runner := consumer.NewKafkaConsumer(cfg.Kafka.Brokers, cfg.Kafka.Topic, cfg.Kafka.GroupID, cfg.Kafka.StartOffset, store, opts...)
+	require.NotNil(t, runner)
+	t.Cleanup(func() { _ = runner.Stop() })
+}
+
+func TestBuildConsumerOptions_LocalNoDLQ(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Storage.RedisURL = ""
+	cfg.Kafka.DLQTopic = ""
+
+	opts := buildConsumerOptions(cfg, discardLogger())
+	assert.Len(t, opts, 1)
 }

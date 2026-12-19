@@ -34,7 +34,9 @@ type KafkaConfig struct {
 	Topic          string
 	GroupID        string
 	StartOffset    int64
-	DedupCacheSize int // Максимум event_id в LRU-кэше дедупликации
+	DedupCacheSize int           // Максимум event_id в локальном LRU-кэше дедупликации
+	DedupTTL       time.Duration // TTL event_id в Redis-дедупликации (при REDIS_URL)
+	DLQTopic       string        // Dead-letter topic для poison-сообщений; пусто — DLQ выключен
 }
 
 type StorageConfig struct {
@@ -85,6 +87,8 @@ func Load() *Config {
 			// В kafka-go -1 — это LastOffset (только новые сообщения).
 			StartOffset:    -2,
 			DedupCacheSize: getEnvInt("CONSUMER_DEDUP_CACHE_SIZE", 100000),
+			DedupTTL:       getEnvDuration("CONSUMER_DEDUP_TTL", time.Hour),
+			DLQTopic:       getEnv("KAFKA_DLQ_TOPIC", "search_events_dlq"),
 		},
 		Storage: StorageConfig{
 			WindowSize:                getEnvDuration("STORAGE_WINDOW_SIZE", 5*time.Minute),
@@ -144,6 +148,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Kafka.DedupCacheSize <= 0 {
 		return fmt.Errorf("consumer dedup cache size must be positive")
+	}
+	if c.Kafka.DedupTTL <= 0 {
+		return fmt.Errorf("consumer dedup TTL must be positive")
+	}
+	if c.Kafka.DLQTopic != "" && strings.TrimSpace(c.Kafka.DLQTopic) != c.Kafka.DLQTopic {
+		return fmt.Errorf("kafka DLQ topic must not contain surrounding whitespace, got %q", c.Kafka.DLQTopic)
 	}
 	if c.Storage.BucketSize < time.Second || c.Storage.BucketSize%time.Second != 0 {
 		return fmt.Errorf("storage bucket size must be a whole number of seconds, got %s", c.Storage.BucketSize)

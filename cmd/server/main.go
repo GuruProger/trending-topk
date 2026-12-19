@@ -78,7 +78,7 @@ func defaultDeps(logger *slog.Logger) appDeps {
 				cfg.Kafka.GroupID,
 				cfg.Kafka.StartOffset,
 				store,
-				consumer.WithDedupCacheSize(cfg.Kafka.DedupCacheSize),
+				buildConsumerOptions(cfg, logger)...,
 			)
 		},
 		setupTracing: observability.SetupTracing,
@@ -137,6 +137,32 @@ func buildStorage(cfg *config.Config, logger *slog.Logger) (storage.TrendingStor
 		}
 	}
 	return store, cleanup, nil
+}
+
+// buildConsumerOptions настраивает dedup (локальный LRU или Redis при REDIS_URL)
+// и DLQ publisher (если KAFKA_DLQ_TOPIC не пуст). KafkaConsumer.Stop закрывает
+// принадлежащие ему Redis-клиент и DLQ writer.
+func buildConsumerOptions(cfg *config.Config, logger *slog.Logger) []consumer.Option {
+	opts := []consumer.Option{consumer.WithDedupCacheSize(cfg.Kafka.DedupCacheSize)}
+	if cfg.Storage.RedisURL != "" {
+		redisOpts, err := redis.ParseURL(cfg.Storage.RedisURL)
+		if err != nil {
+			logger.Error("не удалось разобрать REDIS_URL для дедупликации", "error", err)
+		} else {
+			client := redis.NewClient(redisOpts)
+			opts = append(opts, consumer.WithDedupStore(
+				consumer.NewRedisDedup(client, cfg.Storage.RedisKeyPrefix, cfg.Kafka.DedupTTL),
+			))
+			logger.Info("дедупликация event_id использует Redis",
+				"addr", redisOpts.Addr, "prefix", cfg.Storage.RedisKeyPrefix, "ttl", cfg.Kafka.DedupTTL.String())
+		}
+	}
+	if cfg.Kafka.DLQTopic != "" {
+		opts = append(opts, consumer.WithDLQPublisher(
+			consumer.NewKafkaDLQPublisher(cfg.Kafka.Brokers, cfg.Kafka.DLQTopic),
+		))
+	}
+	return opts
 }
 
 func normalizeDeps(deps appDeps) appDeps {

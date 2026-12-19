@@ -192,3 +192,98 @@ var DedupCacheMissesTotal = promauto.NewCounter(
 		Help:      "Total number of new event_id added to the deduplication cache",
 	},
 )
+
+// KafkaConsumerLagMessages — суммарный lag consumer group по партициям (сообщения).
+// Источник: kafka.Reader.Stats().Lag; обновляется периодически.
+var KafkaConsumerLagMessages = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "kafka_consumer_lag_messages",
+		Help:      "Current consumer lag in messages reported by the Kafka reader",
+	},
+)
+
+// KafkaConsumerQueueLength — текущее заполнение внутренней очереди reader'а.
+// Рост вместе с queue capacity показывает backpressure на consumer.
+var KafkaConsumerQueueLength = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "kafka_consumer_queue_length",
+		Help:      "Current number of messages buffered in the Kafka reader queue",
+	},
+)
+
+// KafkaConsumerQueueCapacity — ёмкость внутренней очереди reader'а.
+var KafkaConsumerQueueCapacity = promauto.NewGauge(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "kafka_consumer_queue_capacity",
+		Help:      "Capacity of the Kafka reader queue",
+	},
+)
+
+// KafkaConsumerFetchesTotal — число fetch-операций reader'а (по данным Stats).
+var KafkaConsumerFetchesTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "kafka_consumer_fetches_total",
+		Help:      "Total number of fetch operations performed by the Kafka reader",
+	},
+)
+
+// KafkaConsumerFetchErrorsTotal — ошибки чтения/fetch Kafka reader'а.
+var KafkaConsumerFetchErrorsTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "kafka_consumer_fetch_errors_total",
+		Help:      "Total number of errors reported by the Kafka reader",
+	},
+)
+
+// KafkaConsumerRebalancesTotal — количество ребалансов consumer group.
+var KafkaConsumerRebalancesTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "kafka_consumer_rebalances_total",
+		Help:      "Total number of consumer group rebalances reported by the Kafka reader",
+	},
+)
+
+// KafkaConsumerMessagesTotal — число сообщений, прочитанных reader'ом.
+var KafkaConsumerMessagesTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "kafka_consumer_messages_total",
+		Help:      "Total number of messages fetched from Kafka by the reader",
+	},
+)
+
+// DLQMessagesTotal считает сообщения, успешно отправленные в dead-letter topic.
+var DLQMessagesTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "dlq_messages_total",
+		Help:      "Total number of poison messages published to the dead-letter topic",
+	},
+	[]string{"reason"},
+)
+
+// DLQPublishErrorsTotal считает ошибки публикации в DLQ.
+// Рост означает риск потери poison-сообщения, поэтому consumer останавливается с ошибкой.
+var DLQPublishErrorsTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "dlq_publish_errors_total",
+		Help:      "Total number of failed attempts to publish a poison message to the DLQ",
+	},
+)
+
+// DedupErrorsTotal считает ошибки внешнего хранилища дедупликации (например, Redis).
+// При ошибке дедупликация работает fail-open: событие пропускается дальше.
+var DedupErrorsTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "dedup_errors_total",
+		Help:      "Total number of errors from the external event deduplication store",
+	},
+)

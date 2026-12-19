@@ -21,6 +21,8 @@ func TestLoad_Defaults(t *testing.T) {
 	assert.False(t, cfg.Server.EnablePprof)
 	assert.Equal(t, []string{"localhost:9092"}, cfg.Kafka.Brokers)
 	assert.Equal(t, 100000, cfg.Kafka.DedupCacheSize)
+	assert.Equal(t, time.Hour, cfg.Kafka.DedupTTL)
+	assert.Equal(t, "search_events_dlq", cfg.Kafka.DLQTopic)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.WindowSize)
 	assert.Equal(t, time.Second, cfg.Storage.BucketSize)
 	assert.Equal(t, 500*time.Millisecond, cfg.Storage.CacheTTL)
@@ -66,6 +68,8 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "1500ms")
 	t.Setenv("ANTIBOT_TTL", "10m")
 	t.Setenv("CONSUMER_DEDUP_CACHE_SIZE", "2500")
+	t.Setenv("CONSUMER_DEDUP_TTL", "30m")
+	t.Setenv("KAFKA_DLQ_TOPIC", "custom_dlq")
 	t.Setenv("OTEL_SERVICE_NAME", "trending-test")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel-collector:4318")
 	t.Setenv("OTEL_TRACES_SAMPLE_RATIO", "0.25")
@@ -96,6 +100,8 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	assert.Equal(t, 1500*time.Millisecond, cfg.Storage.AntiBot.RefillInterval)
 	assert.Equal(t, 10*time.Minute, cfg.Storage.AntiBot.TTL)
 	assert.Equal(t, 2500, cfg.Kafka.DedupCacheSize)
+	assert.Equal(t, 30*time.Minute, cfg.Kafka.DedupTTL)
+	assert.Equal(t, "custom_dlq", cfg.Kafka.DLQTopic)
 	assert.Equal(t, "trending-test", cfg.Observability.ServiceName)
 	assert.Equal(t, "http://otel-collector:4318", cfg.Observability.TracingEndpoint)
 	assert.Equal(t, 0.25, cfg.Observability.TracingSampleRatio)
@@ -119,6 +125,7 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	t.Setenv("ANTIBOT_REFILL_INTERVAL", "0s")
 	t.Setenv("ANTIBOT_TTL", "-1m")
 	t.Setenv("CONSUMER_DEDUP_CACHE_SIZE", "-10")
+	t.Setenv("CONSUMER_DEDUP_TTL", "not-a-duration")
 	t.Setenv("OTEL_TRACES_SAMPLE_RATIO", "not-a-float")
 
 	cfg := Load()
@@ -139,6 +146,8 @@ func TestLoad_InvalidEnvFallsBackToDefaults(t *testing.T) {
 	assert.Equal(t, 2*time.Second, cfg.Storage.AntiBot.RefillInterval)
 	assert.Equal(t, 5*time.Minute, cfg.Storage.AntiBot.TTL)
 	assert.Equal(t, 100000, cfg.Kafka.DedupCacheSize)
+	assert.Equal(t, time.Hour, cfg.Kafka.DedupTTL)
+	assert.Equal(t, "search_events_dlq", cfg.Kafka.DLQTopic)
 	assert.Equal(t, 1.0, cfg.Observability.TracingSampleRatio)
 	assert.Empty(t, cfg.Observability.TracingEndpoint)
 	require.NoError(t, cfg.Validate())
@@ -179,6 +188,8 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 			Kafka: KafkaConfig{
 				Brokers:        []string{"localhost:9092", "kafka-2:9093"},
 				DedupCacheSize: 1000,
+				DedupTTL:       time.Hour,
+				DLQTopic:       "search_events_dlq",
 			},
 			Storage: StorageConfig{
 				WindowSize:                5 * time.Minute,
@@ -213,6 +224,8 @@ func TestConfig_ValidateRejectsInconsistentValues(t *testing.T) {
 		{"broker non-numeric port", func(c *Config) { c.Kafka.Brokers = []string{"kafka:abc"} }},
 		{"broker port out of range", func(c *Config) { c.Kafka.Brokers = []string{"kafka:70000"} }},
 		{"zero dedup cache", func(c *Config) { c.Kafka.DedupCacheSize = 0 }},
+		{"zero dedup ttl", func(c *Config) { c.Kafka.DedupTTL = 0 }},
+		{"whitespace dlq topic", func(c *Config) { c.Kafka.DLQTopic = " search_events_dlq " }},
 		{"bucket below second", func(c *Config) { c.Storage.BucketSize = 500 * time.Millisecond }},
 		{"bucket fractional seconds", func(c *Config) { c.Storage.BucketSize = 1500 * time.Millisecond }},
 		{"window smaller than bucket", func(c *Config) { c.Storage.WindowSize = 500 * time.Millisecond }},
