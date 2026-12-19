@@ -7,6 +7,8 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"math/rand"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -72,6 +74,12 @@ func TestGenConfig_Validate(t *testing.T) {
 		{"negative duplicate rate", func(c *genConfig) { c.duplicateRate = -0.1 }},
 		{"duplicate rate > 1", func(c *genConfig) { c.duplicateRate = 1.1 }},
 		{"poison rate > 1", func(c *genConfig) { c.poisonRate = 2 }},
+		{"negative hot share", func(c *genConfig) { c.hotShare = -0.1 }},
+		{"hot share > 1", func(c *genConfig) { c.hotShare = 1.1 }},
+		{"hot query without share", func(c *genConfig) { c.hotQuery = "hot" }},
+		{"whitespace hot query without share", func(c *genConfig) { c.hotQuery = "   " }},
+		{"hot share without query", func(c *genConfig) { c.hotShare = 0.5 }},
+		{"whitespace hot query with share", func(c *genConfig) { c.hotQuery = " \t "; c.hotShare = 0.5 }},
 		{"zero queries", func(c *genConfig) { c.queries = 0 }},
 		{"zero users", func(c *genConfig) { c.users = 0 }},
 		{"zero batch size", func(c *genConfig) { c.batchSize = 0 }},
@@ -206,10 +214,13 @@ func TestParseConfig_DefaultsAndFlags(t *testing.T) {
 	assert.Equal(t, 500, cfg.rate)
 	assert.Equal(t, 0.05, cfg.duplicateRate)
 	assert.Equal(t, 0.01, cfg.poisonRate)
+	assert.Empty(t, cfg.hotQuery)
+	assert.Zero(t, cfg.hotShare)
 
 	cfg, err = parseConfig([]string{
 		"-brokers", "b1:9092,b2:9092", "-topic", "t", "-duration", "2s", "-rate", "50",
-		"-duplicate-rate", "0.2", "-poison-rate", "0", "-queries", "7", "-users", "3",
+		"-duplicate-rate", "0.2", "-poison-rate", "0", "-hot-query", "hot query with spaces",
+		"-hot-share", "0.35", "-queries", "7", "-users", "3",
 		"-batch-size", "9", "-batch-timeout", "30ms", "-seed", "42",
 	}, func(string) string { return "" }, io.Discard)
 	require.NoError(t, err)
@@ -218,6 +229,8 @@ func TestParseConfig_DefaultsAndFlags(t *testing.T) {
 	assert.Equal(t, 50, cfg.rate)
 	assert.Equal(t, 0.2, cfg.duplicateRate)
 	assert.Zero(t, cfg.poisonRate)
+	assert.Equal(t, "hot query with spaces", cfg.hotQuery)
+	assert.Equal(t, 0.35, cfg.hotShare)
 	assert.Equal(t, 7, cfg.queries)
 	assert.Equal(t, 3, cfg.users)
 	assert.Equal(t, 9, cfg.batchSize)
@@ -242,6 +255,136 @@ func TestParseConfig_Errors(t *testing.T) {
 
 	_, err = parseConfig([]string{"-brokers", " , "}, func(string) string { return "" }, io.Discard)
 	require.Error(t, err)
+}
+
+func TestParseConfig_HotQueryValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr bool
+	}{
+		{"defaults", nil, false},
+		{"hot query and share", []string{"-hot-query", "купить ноутбук", "-hot-share", "0.25"}, false},
+		{"hot query share one", []string{"-hot-query", " hot ", "-hot-share", "1"}, false},
+		{"hot query without share", []string{"-hot-query", "hot"}, true},
+		{"hot query empty explicit", []string{"-hot-query", "", "-hot-share", "0.1"}, true},
+		{"hot query whitespace with share", []string{"-hot-query", "   ", "-hot-share", "0.1"}, true},
+		{"hot query whitespace without share", []string{"-hot-query", " \t "}, true},
+		{"hot share without query", []string{"-hot-share", "0.5"}, true},
+		{"negative hot share", []string{"-hot-query", "hot", "-hot-share", "-0.1"}, true},
+		{"hot share above one", []string{"-hot-query", "hot", "-hot-share", "1.1"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := parseConfig(tt.args, func(string) string { return "" }, io.Discard)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if len(tt.args) > 0 {
+				assert.NotEmpty(t, cfg.hotQuery)
+			}
+		})
+	}
+
+	cfg, err := parseConfig([]string{"-hot-query", "  query with spaces  ", "-hot-share", "0.4"}, func(string) string { return "" }, io.Discard)
+	require.NoError(t, err)
+	assert.Equal(t, "  query with spaces  ", cfg.hotQuery, "hot-query сохраняется как передан")
+	assert.Equal(t, 0.4, cfg.hotShare)
+}
+
+func TestPickQuery_HotShareDistribution(t *testing.T) {
+	cfg := genConfig{queries: 7, hotQuery: "горячий запрос", hotShare: 0.3}
+	rng := rand.New(rand.NewSource(42))
+	const total = 10000
+	hot, regular := 0, 0
+	for i := 0; i < total; i++ {
+		query := pickQuery(rng, cfg)
+		if query == cfg.hotQuery {
+			hot++
+			continue
+		}
+		regular++
+		require.True(t, strings.HasPrefix(query, "loadq-"), "неожиданный query %q", query)
+		n, err := strconv.Atoi(strings.TrimPrefix(query, "loadq-"))
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, n, 0)
+		assert.Less(t, n, cfg.queries)
+	}
+	assert.Positive(t, hot)
+	assert.Positive(t, regular)
+	assert.InDelta(t, 0.3, float64(hot)/float64(total), 0.03)
+
+	rngZero := rand.New(rand.NewSource(42))
+	for i := 0; i < 200; i++ {
+		query := pickQuery(rngZero, genConfig{queries: 5})
+		assert.True(t, strings.HasPrefix(query, "loadq-"))
+	}
+
+	rngOne := rand.New(rand.NewSource(42))
+	for i := 0; i < 200; i++ {
+		query := pickQuery(rngOne, genConfig{queries: 5, hotQuery: "hot", hotShare: 1})
+		assert.Equal(t, "hot", query)
+	}
+}
+
+func TestRun_HotQueryMixAndDuplicates(t *testing.T) {
+	cfg := genConfig{
+		brokers:       []string{"localhost:9092"},
+		topic:         "search_events",
+		duration:      400 * time.Millisecond,
+		rate:          300,
+		duplicateRate: 0.4,
+		poisonRate:    0,
+		hotQuery:      "горячий запрос",
+		hotShare:      0.35,
+		queries:       8,
+		users:         4,
+		batchSize:     16,
+		batchTimeout:  25 * time.Millisecond,
+		seed:          2026,
+	}
+	writer := &fakeBatchWriter{}
+	var out bytes.Buffer
+
+	stats, err := run(context.Background(), cfg, writer, &out)
+	require.NoError(t, err)
+	assert.Zero(t, stats.poison)
+	assert.Positive(t, stats.valid)
+	assert.Positive(t, stats.duplicates)
+	assert.Zero(t, stats.errors)
+
+	messages := writer.snapshot()
+	require.Len(t, messages, int(stats.sent))
+
+	hotCount, regularCount := 0, 0
+	seen := make(map[string][]kafka.Message)
+	for _, msg := range messages {
+		var event models.SearchEvent
+		require.NoError(t, json.Unmarshal(msg.Value, &event))
+		assert.Equal(t, string(msg.Key), event.Query, "ключ сообщения обязан совпадать с query")
+		if event.Query == cfg.hotQuery {
+			hotCount++
+		} else {
+			regularCount++
+			assert.True(t, strings.HasPrefix(event.Query, "loadq-"), "неожиданный query %q", event.Query)
+		}
+		seen[event.EventID] = append(seen[event.EventID], msg)
+	}
+	assert.Positive(t, hotCount, "ожидаются события с hot-query")
+	assert.Positive(t, regularCount, "ожидаются обычные loadq-* события")
+
+	duplicates := 0
+	for id, copies := range seen {
+		assert.LessOrEqual(t, len(copies), 2, "event_id %s встречается %d раз", id, len(copies))
+		if len(copies) == 2 {
+			duplicates++
+			assert.Equal(t, copies[0].Value, copies[1].Value, "дубль должен иметь тот же payload")
+			assert.Equal(t, copies[0].Key, copies[1].Key, "дубль должен иметь тот же key")
+		}
+	}
+	assert.Equal(t, int(stats.duplicates), duplicates, "каждый дубль — вторая копия того же event_id")
 }
 
 func TestBuildWriter_UsesHashBalancerOnQueryKey(t *testing.T) {

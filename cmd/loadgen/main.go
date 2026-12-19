@@ -30,6 +30,8 @@ type genConfig struct {
 	rate          int
 	duplicateRate float64
 	poisonRate    float64
+	hotQuery      string
+	hotShare      float64
 	queries       int
 	users         int
 	batchSize     int
@@ -60,6 +62,19 @@ func (c *genConfig) validate() error {
 	}
 	if c.poisonRate < 0 || c.poisonRate > 1 {
 		return errors.New("poison-rate должен быть в диапазоне 0..1")
+	}
+	if c.hotShare < 0 || c.hotShare > 1 {
+		return errors.New("hot-share должен быть в диапазоне 0..1")
+	}
+	trimmedHotQuery := strings.TrimSpace(c.hotQuery)
+	if c.hotQuery != "" && trimmedHotQuery == "" {
+		return errors.New("hot-query не может состоять только из пробелов")
+	}
+	if trimmedHotQuery != "" && c.hotShare <= 0 {
+		return errors.New("при заданном hot-query hot-share должен быть > 0")
+	}
+	if c.hotShare > 0 && trimmedHotQuery == "" {
+		return errors.New("при hot-share > 0 hot-query не может быть пустым")
 	}
 	if c.queries <= 0 {
 		return errors.New("queries должен быть положительным")
@@ -184,7 +199,7 @@ func run(ctx context.Context, cfg genConfig, writer batchWriter, out io.Writer) 
 				batch = append(batch, kafka.Message{Key: []byte("poison"), Value: payload})
 			} else {
 				stats.valid++
-				query := fmt.Sprintf("loadq-%04d", rng.Intn(cfg.queries))
+				query := pickQuery(rng, cfg)
 				user := fmt.Sprintf("loadu-%04d", rng.Intn(cfg.users))
 				payload, err := json.Marshal(models.SearchEvent{
 					EventID:   fmt.Sprintf("load-%d-%d", seed, seq),
@@ -214,6 +229,15 @@ func run(ctx context.Context, cfg genConfig, writer batchWriter, out io.Writer) 
 			}
 		}
 	}
+}
+
+// pickQuery выбирает query для валидного события: с вероятностью hotShare
+// используется фиксированный hotQuery, иначе — случайный из loadq-NNNN.
+func pickQuery(rng *rand.Rand, cfg genConfig) string {
+	if cfg.hotShare > 0 && rng.Float64() < cfg.hotShare {
+		return cfg.hotQuery
+	}
+	return fmt.Sprintf("loadq-%04d", rng.Intn(cfg.queries))
 }
 
 func buildWriter(cfg genConfig) *kafka.Writer {
@@ -268,6 +292,8 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (genC
 	rate := fs.Int("rate", 500, "интенсивность событий в секунду")
 	duplicateRate := fs.Float64("duplicate-rate", 0.05, "доля событий, продублированных с тем же event_id")
 	poisonRate := fs.Float64("poison-rate", 0.01, "доля poison-сообщений (invalid_json/invalid_query)")
+	hotQuery := fs.String("hot-query", "", "фиксированный query для доли трафика hot-share")
+	hotShare := fs.Float64("hot-share", 0, "доля валидных событий с hot-query (0..1)")
 	queries := fs.Int("queries", 1000, "число уникальных query")
 	users := fs.Int("users", 500, "число уникальных user_id")
 	batchSize := fs.Int("batch-size", 100, "размер батча writer'а")
@@ -284,6 +310,8 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (genC
 		rate:          *rate,
 		duplicateRate: *duplicateRate,
 		poisonRate:    *poisonRate,
+		hotQuery:      *hotQuery,
+		hotShare:      *hotShare,
 		queries:       *queries,
 		users:         *users,
 		batchSize:     *batchSize,
