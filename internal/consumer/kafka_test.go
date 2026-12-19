@@ -355,3 +355,106 @@ func TestKafkaConsumer_DedupMetrics(t *testing.T) {
 	require.NoError(t, metrics.DedupCacheSize.Write(&gauge))
 	assert.Equal(t, float64(1), gauge.GetGauge().GetValue())
 }
+
+type orderedDedup struct {
+	mu          sync.Mutex
+	checks      []string
+	remembers   []string
+	checkErr    error
+	rememberErr error
+}
+
+func (d *orderedDedup) Check(_ context.Context, eventID string) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.checks = append(d.checks, eventID)
+	return false, d.checkErr
+}
+
+func (d *orderedDedup) Remember(_ context.Context, eventID string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.remembers = append(d.remembers, eventID)
+	return d.rememberErr
+}
+
+func (d *orderedDedup) snapshot() (checks, remembers []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.checks...), append([]string(nil), d.remembers...)
+}
+
+func TestKafkaConsumer_RemembersEventIDOnlyAfterCommit(t *testing.T) {
+	msg := kafka.Message{Value: []byte(`{"event_id":"evt-order","query":"iphone","timestamp":1716800000000,"user_id":"u1"}`)}
+	store := newRecordingStorage()
+	dedup := &orderedDedup{}
+	reader := &fakeReader{steps: []readStep{{msg: msg}, {block: true}}}
+	c := &KafkaConsumer{reader: reader, storage: store, dedup: dedup}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Start(ctx) }()
+
+	require.Eventually(t, func() bool {
+		_, remembers := dedup.snapshot()
+		return len(remembers) == 1
+	}, time.Second, 5*time.Millisecond)
+	assert.Len(t, store.snapshot(), 1)
+	assert.Len(t, reader.commitSnapshot(), 1)
+	checks, remembers := dedup.snapshot()
+	assert.Equal(t, []string{"evt-order"}, checks)
+	assert.Equal(t, []string{"evt-order"}, remembers)
+
+	cancel()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Start не завершился после отмены контекста")
+	}
+}
+
+func TestKafkaConsumer_DoesNotRememberEventIDWhenCommitFails(t *testing.T) {
+	msg := kafka.Message{Value: []byte(`{"event_id":"evt-commit-fail","query":"iphone","timestamp":1716800000000,"user_id":"u1"}`)}
+	store := newRecordingStorage()
+	dedup := &orderedDedup{}
+	reader := &fakeReader{
+		steps:     []readStep{{msg: msg}},
+		commitErr: errors.New("commit failed"),
+	}
+	c := &KafkaConsumer{reader: reader, storage: store, dedup: dedup}
+
+	err := c.Start(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "commit offset")
+	assert.Len(t, store.snapshot(), 1)
+	checks, remembers := dedup.snapshot()
+	assert.Equal(t, []string{"evt-commit-fail"}, checks)
+	assert.Empty(t, remembers, "при ошибке commit offset event_id не должен запоминаться")
+}
+
+func TestKafkaConsumer_RememberErrorIsFailOpen(t *testing.T) {
+	msg := kafka.Message{Value: []byte(`{"event_id":"evt-rem-fail","query":"iphone","timestamp":1716800000000,"user_id":"u1"}`)}
+	store := newRecordingStorage()
+	dedup := &orderedDedup{rememberErr: errors.New("redis down")}
+	reader := &fakeReader{steps: []readStep{{msg: msg}, {block: true}}}
+	c := &KafkaConsumer{reader: reader, storage: store, dedup: dedup}
+
+	before := counterValue(t, metrics.DedupErrorsTotal)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Start(ctx) }()
+
+	require.Eventually(t, func() bool {
+		_, remembers := dedup.snapshot()
+		return len(remembers) == 1
+	}, time.Second, 5*time.Millisecond)
+	assert.Equal(t, before+1, counterValue(t, metrics.DedupErrorsTotal))
+	cancel()
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Start не завершился после отмены контекста")
+	}
+}

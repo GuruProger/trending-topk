@@ -51,6 +51,8 @@ type KafkaConsumer struct {
 	dedup DedupStore
 	// dlq публикует poison-сообщения; nil означает, что DLQ выключен.
 	dlq DeadLetterPublisher
+	// lagSource считает точный per-partition lag группы; nil — только Reader.Stats().
+	lagSource LagSource
 }
 
 // Option настраивает KafkaConsumer.
@@ -80,6 +82,14 @@ func WithDLQPublisher(publisher DeadLetterPublisher) Option {
 	}
 }
 
+// WithLagSource подменяет источник точного per-partition lag (например, в тестах).
+// Nil отключает точный lag и оставляет оценку из Reader.Stats().Lag.
+func WithLagSource(source LagSource) Option {
+	return func(c *KafkaConsumer) {
+		c.lagSource = source
+	}
+}
+
 // NewKafkaConsumer создает consumer.
 // startOffset задает, откуда читать при отсутствии сохраненного offset у группы:
 // kafka.FirstOffset (-2) — с начала топика, kafka.LastOffset (-1) — только новые сообщения.
@@ -96,8 +106,9 @@ func NewKafkaConsumer(brokers []string, topic, groupID string, startOffset int64
 		ReadLagInterval: consumerStatsInterval,
 	})
 	c := &KafkaConsumer{
-		reader:  reader,
-		storage: store,
+		reader:    reader,
+		storage:   store,
+		lagSource: NewKafkaLagSource(brokers, topic, groupID, startOffset),
 	}
 	WithDedupCacheSize(defaultDedupCacheSize)(c)
 	for _, opt := range opts {
@@ -133,7 +144,8 @@ func (c *KafkaConsumer) Start(ctx context.Context) error {
 			continue
 		}
 
-		if err := c.handleMessageContext(ctx, msg); err != nil {
+		eventID, err := c.handleMessageContext(ctx, msg)
+		if err != nil {
 			if ctx.Err() != nil {
 				slog.Info("kafka consumer остановлен во время обработки сообщения")
 				return nil
@@ -152,6 +164,9 @@ func (c *KafkaConsumer) Start(ctx context.Context) error {
 				"topic", msg.Topic, "partition", msg.Partition, "offset", msg.Offset, "error", err)
 			return fmt.Errorf("commit offset %s[%d]@%d: %w", msg.Topic, msg.Partition, msg.Offset, err)
 		}
+		// Маркер event_id ставится только после commit: падение раньше приводит
+		// к повторной доставке, а не к ложному пропуску события (at-least-once).
+		c.rememberEvent(ctx, eventID)
 	}
 }
 
@@ -189,6 +204,9 @@ func (c *KafkaConsumer) reportStats(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.updateStatsMetrics(c.reader.Stats())
+			// Точный per-partition lag перекрывает оценку Reader.Stats().Lag;
+			// при ошибке запроса остаётся значение из Stats.
+			c.reportPartitionLag(ctx)
 		}
 	}
 }
@@ -215,32 +233,39 @@ func (c *KafkaConsumer) updateStatsMetrics(stats kafka.ReaderStats) {
 
 // handleMessage обрабатывает value одного Kafka-сообщения без метаданных.
 // Используется в unit/fuzz-тестах и бенчмарках; Start вызывает handleMessageContext.
+// В отличие от Start, unit-путь запоминает event_id сразу после обработки.
 func (c *KafkaConsumer) handleMessage(value []byte) error {
-	return c.handleMessageContext(context.Background(), kafka.Message{Value: value})
+	eventID, err := c.handleMessageContext(context.Background(), kafka.Message{Value: value})
+	if err == nil && eventID != "" {
+		c.rememberEvent(context.Background(), eventID)
+	}
+	return err
 }
 
-// handleMessageContext обрабатывает одно Kafka-сообщение.
+// handleMessageContext обрабатывает одно Kafka-сообщение и возвращает event_id,
+// который нужно запомнить в dedup после успешного commit offset (пусто, если
+// событие не принято, дубль или poison).
 // Возвращает ошибку только при невозможности доставить poison-сообщение в DLQ:
 // в этом случае offset не коммитится, consumer останавливается, чтобы не потерять данные.
-func (c *KafkaConsumer) handleMessageContext(ctx context.Context, msg kafka.Message) error {
+func (c *KafkaConsumer) handleMessageContext(ctx context.Context, msg kafka.Message) (string, error) {
 	var event models.SearchEvent
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
 		slog.Warn("ошибка десериализации сообщения", "error", err)
 		// Считаем битые сообщения отдельно, чтобы замечать проблемы со смежным сервисом
 		metrics.EventsProcessedTotal.WithLabelValues("invalid_json").Inc()
-		return c.publishDLQ(ctx, msg, "invalid_json", err.Error())
+		return "", c.publishDLQ(ctx, msg, "invalid_json", err.Error())
 	}
 
 	// Валидируем и нормализуем событие перед обработкой.
 	// Делаем это до замера лага, чтобы не искажать метрику невалидными данными.
 	if !c.validateAndNormalize(&event) {
-		return c.publishDLQ(ctx, msg, "invalid_query", "query is empty")
+		return "", c.publishDLQ(ctx, msg, "invalid_query", "query is empty")
 	}
 
 	// Дедупликация повторной доставки из Kafka (at-least-once).
 	if c.isDuplicate(ctx, event.EventID) {
 		metrics.EventsProcessedTotal.WithLabelValues("duplicate").Inc()
-		return nil
+		return "", nil
 	}
 
 	// Измеряем лаг - разницу между timestamp события и временем его обработки.
@@ -255,7 +280,7 @@ func (c *KafkaConsumer) handleMessageContext(ctx context.Context, msg kafka.Mess
 	start := time.Now()
 	c.storage.Add(event)
 	metrics.ConsumerProcessingDuration.Observe(time.Since(start).Seconds())
-	return nil
+	return event.EventID, nil
 }
 
 // publishDLQ отправляет poison-сообщение в DLQ, если publisher настроен.
@@ -292,7 +317,7 @@ func (c *KafkaConsumer) isDuplicate(ctx context.Context, eventID string) bool {
 	if eventID == "" || c.dedup == nil {
 		return false
 	}
-	duplicate, err := c.dedup.CheckAndRemember(ctx, eventID)
+	duplicate, err := c.dedup.Check(ctx, eventID)
 	if err != nil {
 		metrics.DedupErrorsTotal.Inc()
 		slog.Warn("ошибка хранилища дедупликации, пропускаем событие (fail-open)",
@@ -305,6 +330,20 @@ func (c *KafkaConsumer) isDuplicate(ctx context.Context, eventID string) bool {
 		metrics.DedupCacheMissesTotal.Inc()
 	}
 	return duplicate
+}
+
+// rememberEvent фиксирует event_id после успешного commit offset.
+// Ошибка не останавливает consumer (fail-open): при следующей доставке событие
+// будет обработано повторно, что допустимо для at-least-once.
+func (c *KafkaConsumer) rememberEvent(ctx context.Context, eventID string) {
+	if eventID == "" || c.dedup == nil {
+		return
+	}
+	if err := c.dedup.Remember(ctx, eventID); err != nil {
+		metrics.DedupErrorsTotal.Inc()
+		slog.Warn("не удалось запомнить event_id после commit (fail-open)",
+			"event_id", eventID, "error", err)
+	}
 }
 
 // validateAndNormalize проверяет обязательные поля события и нормализует их при необходимости.

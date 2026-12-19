@@ -327,3 +327,43 @@ var MergeDurationSeconds = promauto.NewHistogram(
 		Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
 	},
 )
+
+// KafkaPartitionLagMessages — точный lag партиции топика для consumer group:
+// high watermark (ListOffsets LastOffset) минус committed offset (OffsetFetch).
+var KafkaPartitionLagMessages = promauto.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "kafka_partition_lag_messages",
+		Help:      "Exact per-partition lag in messages (high watermark minus committed offset of the consumer group)",
+	},
+	[]string{"topic", "partition"},
+)
+
+// KafkaPartitionHighWatermark — high watermark партиции (next offset to be written).
+var KafkaPartitionHighWatermark = promauto.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "kafka_partition_high_watermark",
+		Help:      "High watermark offset of the Kafka partition",
+	},
+	[]string{"topic", "partition"},
+)
+
+// KafkaPartitionCommittedOffset — committed offset группы для партиции (-1, если не коммитился).
+var KafkaPartitionCommittedOffset = promauto.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Namespace: "trending",
+		Name:      "kafka_partition_committed_offset",
+		Help:      "Committed offset of the consumer group for the Kafka partition (-1 when not committed)",
+	},
+	[]string{"topic", "partition"},
+)
+
+// KafkaPartitionLagErrorsTotal — ошибки запросов точного per-partition lag.
+var KafkaPartitionLagErrorsTotal = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "trending",
+		Name:      "kafka_partition_lag_errors_total",
+		Help:      "Total number of errors while querying exact per-partition lag from Kafka",
+	},
+)

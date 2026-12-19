@@ -22,11 +22,13 @@ const (
 )
 
 // DedupStore — хранилище дедупликации event_id.
-// CheckAndRemember возвращает duplicate=true, если event_id уже встречался,
-// и запоминает новый event_id. Ошибка означает недоступность хранилища;
-// consumer в этом случае работает fail-open (пропускает событие дальше).
+// Check возвращает duplicate=true, если event_id уже обработан и запомнен.
+// Remember фиксирует event_id после успешного commit offset: падение между
+// обработкой и commit приводит к повторной доставке, а не к ложному дублю.
+// Ошибка означает недоступность хранилища; consumer работает fail-open.
 type DedupStore interface {
-	CheckAndRemember(ctx context.Context, eventID string) (duplicate bool, err error)
+	Check(ctx context.Context, eventID string) (duplicate bool, err error)
+	Remember(ctx context.Context, eventID string) error
 }
 
 // LocalDedup — LRU-кэш event_id в памяти процесса.
@@ -49,11 +51,16 @@ func NewLocalDedup(size int) *LocalDedup {
 	return d
 }
 
-// CheckAndRemember проверяет и запоминает event_id в LRU.
-func (d *LocalDedup) CheckAndRemember(_ context.Context, eventID string) (bool, error) {
-	duplicate, _ := d.cache.ContainsOrAdd(eventID, struct{}{})
+// Check проверяет event_id в локальном LRU без запоминания.
+func (d *LocalDedup) Check(_ context.Context, eventID string) (bool, error) {
+	return d.cache.Contains(eventID), nil
+}
+
+// Remember запоминает event_id в LRU после commit offset.
+func (d *LocalDedup) Remember(_ context.Context, eventID string) error {
+	d.cache.Add(eventID, struct{}{})
 	metrics.DedupCacheSize.Set(float64(d.cache.Len()))
-	return duplicate, nil
+	return nil
 }
 
 // Len возвращает текущее число элементов в LRU.
@@ -61,10 +68,11 @@ func (d *LocalDedup) Len() int {
 	return d.cache.Len()
 }
 
-// RedisDedup — разделяемая дедупликация event_id через Redis SET NX EX.
+// RedisDedup — разделяемая дедупликация event_id через Redis EXISTS + SET NX EX.
 // Ключ — <prefix>:dedup:<sha256(event_id)>, поэтому длина event_id не влияет
-// на размер ключа. После успешного SET NX событие считается обработанным
-// на всех репликах и после рестарта в пределах TTL.
+// на размер ключа. Маркер ставится после commit offset, поэтому падение между
+// обработкой и commit приводит к повторной доставке (at-least-once), а не к
+// потере события.
 type RedisDedup struct {
 	client *redis.Client
 	prefix string
@@ -88,20 +96,35 @@ func NewRedisDedup(client *redis.Client, prefix string, ttl time.Duration) *Redi
 	}
 }
 
-// CheckAndRemember атомарно запоминает event_id через SET NX с TTL.
-// Если ключ уже существует — возвращает duplicate=true.
-func (d *RedisDedup) CheckAndRemember(ctx context.Context, eventID string) (bool, error) {
+func (d *RedisDedup) key(eventID string) string {
 	sum := sha256.Sum256([]byte(eventID))
-	key := d.prefix + hex.EncodeToString(sum[:])
+	return d.prefix + hex.EncodeToString(sum[:])
+}
 
+// Check проверяет наличие маркера event_id в Redis.
+func (d *RedisDedup) Check(ctx context.Context, eventID string) (bool, error) {
+	key := d.key(eventID)
 	opCtx, cancel := context.WithTimeout(ctx, dedupRedisTimeout)
 	defer cancel()
 
-	added, err := d.client.SetNX(opCtx, key, 1, d.ttl).Result()
+	exists, err := d.client.Exists(opCtx, key).Result()
 	if err != nil {
-		return false, fmt.Errorf("redis SETNX %s: %w", key, err)
+		return false, fmt.Errorf("redis EXISTS %s: %w", key, err)
 	}
-	return !added, nil
+	return exists > 0, nil
+}
+
+// Remember ставит маркер event_id через SET NX EX после commit offset.
+// Если маркер уже появился из-за гонки, это не ошибка (at-least-once).
+func (d *RedisDedup) Remember(ctx context.Context, eventID string) error {
+	key := d.key(eventID)
+	opCtx, cancel := context.WithTimeout(ctx, dedupRedisTimeout)
+	defer cancel()
+
+	if _, err := d.client.SetNX(opCtx, key, 1, d.ttl).Result(); err != nil {
+		return fmt.Errorf("redis SETNX %s: %w", key, err)
+	}
+	return nil
 }
 
 // Close закрывает Redis-клиент.

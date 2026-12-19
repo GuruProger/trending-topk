@@ -31,21 +31,20 @@ func TestLocalDedup_CheckAndRemember(t *testing.T) {
 	d := NewLocalDedup(2)
 	ctx := context.Background()
 
-	dup, err := d.CheckAndRemember(ctx, "evt-1")
+	dup, err := d.Check(ctx, "evt-1")
 	require.NoError(t, err)
 	assert.False(t, dup)
 
-	dup, err = d.CheckAndRemember(ctx, "evt-1")
+	require.NoError(t, d.Remember(ctx, "evt-1"))
+	dup, err = d.Check(ctx, "evt-1")
 	require.NoError(t, err)
 	assert.True(t, dup)
 
 	// Вытеснение LRU: третий event_id вытесняет первый.
 	for _, id := range []string{"evt-2", "evt-3"} {
-		dup, err = d.CheckAndRemember(ctx, id)
-		require.NoError(t, err)
-		assert.False(t, dup)
+		require.NoError(t, d.Remember(ctx, id))
 	}
-	dup, err = d.CheckAndRemember(ctx, "evt-1")
+	dup, err = d.Check(ctx, "evt-1")
 	require.NoError(t, err)
 	assert.False(t, dup, "вытесненный event_id должен обрабатываться заново")
 	assert.Equal(t, 2, d.Len())
@@ -57,11 +56,12 @@ func TestRedisDedup_DuplicateAcrossReplicasAndRestart(t *testing.T) {
 	replicaB := NewRedisDedup(newTestRedisClient(t, mr.Addr()), "test-prefix", time.Minute)
 	ctx := context.Background()
 
-	dup, err := replicaA.CheckAndRemember(ctx, "evt-42")
+	dup, err := replicaA.Check(ctx, "evt-42")
 	require.NoError(t, err)
 	assert.False(t, dup)
+	require.NoError(t, replicaA.Remember(ctx, "evt-42"))
 
-	dup, err = replicaB.CheckAndRemember(ctx, "evt-42")
+	dup, err = replicaB.Check(ctx, "evt-42")
 	require.NoError(t, err)
 	assert.True(t, dup, "другая реплика должна видеть event_id через Redis")
 
@@ -83,8 +83,9 @@ func TestRedisDedup_DefaultsAndClose(t *testing.T) {
 	// Недоступный Redis возвращает ошибку (consumer обработает её fail-open).
 	dClose := NewRedisDedup(newTestRedisClient(t, mr.Addr()), "test", time.Minute)
 	mr.Close()
-	_, err := dClose.CheckAndRemember(context.Background(), "evt")
+	_, err := dClose.Check(context.Background(), "evt")
 	require.Error(t, err)
+	require.Error(t, dClose.Remember(context.Background(), "evt"))
 }
 
 func TestRedisDedup_TTLExpires(t *testing.T) {
@@ -92,12 +93,13 @@ func TestRedisDedup_TTLExpires(t *testing.T) {
 	d := NewRedisDedup(newTestRedisClient(t, mr.Addr()), "test", time.Minute)
 	ctx := context.Background()
 
-	dup, err := d.CheckAndRemember(ctx, "evt-ttl")
+	dup, err := d.Check(ctx, "evt-ttl")
 	require.NoError(t, err)
 	assert.False(t, dup)
+	require.NoError(t, d.Remember(ctx, "evt-ttl"))
 
 	mr.FastForward(2 * time.Minute)
-	dup, err = d.CheckAndRemember(ctx, "evt-ttl")
+	dup, err = d.Check(ctx, "evt-ttl")
 	require.NoError(t, err)
 	assert.False(t, dup, "после истечения TTL повторный event_id обрабатывается заново")
 }
@@ -125,8 +127,12 @@ type failingDedup struct {
 	err error
 }
 
-func (f failingDedup) CheckAndRemember(context.Context, string) (bool, error) {
+func (f failingDedup) Check(context.Context, string) (bool, error) {
 	return false, f.err
+}
+
+func (f failingDedup) Remember(context.Context, string) error {
+	return f.err
 }
 
 func TestKafkaConsumer_DedupFailureIsFailOpen(t *testing.T) {
@@ -137,7 +143,7 @@ func TestKafkaConsumer_DedupFailureIsFailOpen(t *testing.T) {
 	require.NoError(t, c.handleMessage([]byte(`{"event_id":"evt-fail","query":"iphone","timestamp":1716800000000}`)))
 
 	assert.Len(t, store.snapshot(), 1, "при ошибке dedup событие обрабатывается (fail-open)")
-	assert.Equal(t, before+1, counterValue(t, metrics.DedupErrorsTotal))
+	assert.Equal(t, before+2, counterValue(t, metrics.DedupErrorsTotal), "ошибка Check и последующая ошибка Remember обе учитываются")
 }
 
 func TestKafkaConsumer_StopClosesDedup(t *testing.T) {
@@ -148,6 +154,6 @@ func TestKafkaConsumer_StopClosesDedup(t *testing.T) {
 
 	require.NoError(t, c.Stop())
 	mr.Close()
-	_, err := d.CheckAndRemember(context.Background(), "after-stop")
+	err := d.Remember(context.Background(), "after-stop")
 	assert.Error(t, err, "клиент дедупликации должен быть закрыт вместе с consumer")
 }

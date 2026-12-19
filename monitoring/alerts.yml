@@ -112,8 +112,26 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Высокая оценка fetch lag Kafka reader'а"
-          description: "Оценка lag (kafka-go Reader.Stats().Lag, последняя полученная партиция) превышает 10000 сообщений последние 5 минут (текущее значение: {{ $value }}). Это индикатор, а не точный суммарный lag группы — смотрите также TrendingKafkaLagHigh и TrendingKafkaQueueSaturated."
+          summary: "Высокий суммарный lag consumer group по Kafka"
+          description: "Суммарный lag группы (точный per-partition high watermark минус committed offset; при ошибке запроса — оценка kafka-go Reader.Stats().Lag) превышает 10000 сообщений последние 5 минут (текущее значение: {{ $value }})."
+
+      - alert: TrendingKafkaPartitionLagHigh
+        expr: max by (topic, partition) (trending_kafka_partition_lag_messages) > 5000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Высокий lag отдельной партиции Kafka"
+          description: "Точный lag партиции {{ $labels.topic }}[{{ $labels.partition }}] (high watermark минус committed offset группы) превышает 5000 сообщений последние 5 минут (текущее значение: {{ $value }}). Возможен перекос партиционирования или зависшая реплика."
+
+      - alert: TrendingKafkaLagSourceErrors
+        expr: rate(trending_kafka_partition_lag_errors_total[5m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ошибки запроса точного lag из Kafka"
+          description: "Consumer не может получить committed offset/high watermark для точного lag дольше 10 минут ({{ $value | humanize }} ошибок/с); метрика kafka_consumer_lag_messages откатывается к оценке Reader.Stats().Lag. Проверьте брокеров Kafka и права группы."
 
       - alert: TrendingKafkaQueueSaturated
         expr: |

@@ -279,7 +279,7 @@ trending-topk/
 │   ├── observability/
 │   │   ├── logger.go               # JSON slog-логгер по LOG_LEVEL
 │   │   └── tracing.go              # Опциональный OTLP/HTTP экспорт трейсов
-│   ├── metrics/metrics.go          # Определения 32 Prometheus-метрик
+│   ├── metrics/metrics.go          # Определения 36 Prometheus-метрик
 │   ├── models/event.go             # Контракт SearchEvent (включая event_id)
 │   └── storage/
 │       ├── storage.go              # Интерфейсы TrendingStorage/StopListStore/AntiBotLimiter, Options, Dependencies
@@ -296,7 +296,7 @@ trending-topk/
 │   └── smoke.sh                    # Smoke: демо-продюсер, accepted/blocked, /api/v1/trending
 ├── monitoring/
 │   ├── prometheus.yml              # Конфиг Prometheus + rule_files
-│   ├── alerts.yml                  # 13 алертов (down, latency, 5xx, cache, lag, anti-bot, DLQ, dedup, queue, merge)
+│   ├── alerts.yml                  # 15 алертов (down, latency, 5xx, cache, lag, anti-bot, DLQ, dedup, queue, merge)
 │   └── grafana/provisioning/       # Auto-provisioned datasources & dashboards
 ├── docs/
 │   ├── adr/0001-architecture-and-consistency.md # ADR по in-memory окну, шардам и Redis
@@ -385,7 +385,7 @@ flowchart LR
 | `query`     | `string`          | Основной объект агрегации — сам поисковый запрос                                                                                                                                                                                                    |
 | `timestamp` | `int64` (Unix ms) | Позволяет корректно строить скользящее окно и обрабатывать **out-of-order** события из Kafka (partition rebalance, задержки сети). Не полагаемся на `kafka.Message.Time`, т.к. он отражает момент записи в топик, а не момент действия пользователя |
 | `user_id`   | `string`          | Необходим для **анти-бота**: связка `(user_id, query)` позволяет отследить аномальную активность конкретного пользователя и отфильтровать накрутки. Без этого поля защититься от таргетированных атак невозможно. Пустой `user_id` допустим: такие события не лимитируются анти-ботом (стабильного идентификатора нет) |
-| `event_id`  | `string` (optional) | Ключ идемпотентности для at-least-once доставки Kafka. Consumer хранит последние `CONSUMER_DEDUP_CACHE_SIZE` значений в LRU и отбрасывает повторы со статусом `duplicate`. События без `event_id` обрабатываются как раньше |
+| `event_id`  | `string` (optional) | Ключ идемпотентности для at-least-once доставки Kafka. Consumer проверяет маркер до обработки, а записывает его только после успешного commit offset (Redis `SET NX EX` или локальный LRU `CONSUMER_DEDUP_CACHE_SIZE`), поэтому падение до commit приводит к повторной доставке, а не к потере события. Повторы отбрасываются со статусом `duplicate`. События без `event_id` обрабатываются как раньше |
 
 ### Почему **нет** `session_id` / `ip`?
 
@@ -785,7 +785,7 @@ Docker-стека.
 
 ## 📊 Мониторинг
 
-Сервис экспортирует **32 метрики Prometheus**, сгруппированных по назначению.
+Сервис экспортирует **36 метрик Prometheus**, сгруппированных по назначению.
 
 ### Business-метрики
 
@@ -805,8 +805,10 @@ Docker-стека.
 - `trending_api_in_flight_requests` — gauge одновременно обрабатываемых HTTP-запросов (конкурентность)
 - `trending_consumer_processing_duration_seconds` — время обработки одного Kafka-сообщения
 - `trending_kafka_message_lag_seconds` — отставание от реального времени
-- `trending_kafka_consumer_lag_messages` / `_queue_length` / `_queue_capacity` — оценка fetch lag reader'а (для
-  group-reader kafka-go это lag последней полученной партиции, а не сумма по группе) и заполнение очереди
+- `trending_kafka_consumer_lag_messages` — суммарный lag группы по точным per-partition данным (high watermark минус committed offset); при ошибке запроса Kafka остаётся оценка `Reader.Stats().Lag`
+- `trending_kafka_partition_lag_messages{topic,partition}` / `trending_kafka_partition_high_watermark{topic,partition}` / `trending_kafka_partition_committed_offset{topic,partition}` — точный lag, high watermark и committed offset по каждой партиции (5с период)
+- `trending_kafka_partition_lag_errors_total` — ошибки запросов точного lag
+- `trending_kafka_consumer_queue_length` / `_queue_capacity` — заполнение внутренней очереди reader'а
 - `trending_kafka_consumer_fetches_total` / `_messages_total` / `_fetch_errors_total` / `_rebalances_total` — активность consumer group
 - `trending_cache_rebuild_duration_seconds` — время самой тяжёлой операции
 - `trending_merge_requests_total{peer,status}` / `trending_merge_peer_up{peer}` — запросы merge к пирам и их доступность
@@ -849,8 +851,10 @@ trending_storage_unique_queries / trending_storage_max_unique_queries
 sum by (reason) (rate(trending_dlq_messages_total[1m]))
 increase(trending_dlq_publish_errors_total[5m])
 
-# Оценка fetch lag reader'а (сообщения) и заполнение очереди
+# Точный lag по партициям/суммарно и заполнение очереди
+trending_kafka_partition_lag_messages
 trending_kafka_consumer_lag_messages
+trending_kafka_partition_lag_errors_total
 trending_kafka_consumer_queue_length / clamp_min(trending_kafka_consumer_queue_capacity, 1)
 
 # Сетевой merge top-K: запросы к пирам, частичные ответы и p95 длительности
@@ -908,7 +912,9 @@ http://localhost:9090/alerts.
 | `TrendingDLQPublishFailed` | ошибки публикации poison-сообщения в DLQ | critical |
 | `TrendingDLQPoisonRateHigh` | доля poison-сообщений в DLQ > 5% 10 минут | warning |
 | `TrendingDedupErrors` | ошибки Redis-дедупликации (fail-open) | warning |
-| `TrendingKafkaConsumerLagHigh` | оценка fetch lag reader'а > 10000 сообщений 5 минут | warning |
+| `TrendingKafkaConsumerLagHigh` | суммарный точный lag группы (fallback — оценка Reader.Stats().Lag) > 10000 сообщений 5 минут | warning |
+| `TrendingKafkaPartitionLagHigh` | точный lag партиции > 5000 сообщений 5 минут | warning |
+| `TrendingKafkaLagSourceErrors` | ошибки запросов точного lag из Kafka 10 минут | warning |
 | `TrendingKafkaQueueSaturated` | очередь reader'а заполнена > 80% 5 минут | warning |
 | `TrendingMergePeerDown` | `trending_merge_peer_up == 0` у пира 2 минуты | warning |
 | `TrendingMergePartialResults` | ответы с `partial: true` за 5 минут | warning |

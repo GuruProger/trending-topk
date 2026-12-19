@@ -53,7 +53,8 @@ func TestHandleMessage_PoisonMessagesGoToDLQ(t *testing.T) {
 		Offset:    17,
 		Value:     rawInvalid,
 	}
-	require.NoError(t, c.handleMessageContext(context.Background(), msg))
+	_, err := c.handleMessageContext(context.Background(), msg)
+	require.NoError(t, err)
 	require.NoError(t, c.handleMessage([]byte(`{"query":"","user_id":"u1"}`)))
 
 	records := dlq.snapshot()
