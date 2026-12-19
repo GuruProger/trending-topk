@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -196,7 +198,7 @@ func TestRun_ContextCanceled(t *testing.T) {
 
 func TestParseConfig_DefaultsAndFlags(t *testing.T) {
 	env := map[string]string{"KAFKA_BROKERS": " k1:9092, k2:9092 ", "KAFKA_TOPIC": "custom"}
-	cfg, err := parseConfig(nil, func(k string) string { return env[k] })
+	cfg, err := parseConfig(nil, func(k string) string { return env[k] }, io.Discard)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"k1:9092", "k2:9092"}, cfg.brokers)
 	assert.Equal(t, "custom", cfg.topic)
@@ -209,7 +211,7 @@ func TestParseConfig_DefaultsAndFlags(t *testing.T) {
 		"-brokers", "b1:9092,b2:9092", "-topic", "t", "-duration", "2s", "-rate", "50",
 		"-duplicate-rate", "0.2", "-poison-rate", "0", "-queries", "7", "-users", "3",
 		"-batch-size", "9", "-batch-timeout", "30ms", "-seed", "42",
-	}, func(string) string { return "" })
+	}, func(string) string { return "" }, io.Discard)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"b1:9092", "b2:9092"}, cfg.brokers)
 	assert.Equal(t, 2*time.Second, cfg.duration)
@@ -223,14 +225,22 @@ func TestParseConfig_DefaultsAndFlags(t *testing.T) {
 	assert.Equal(t, int64(42), cfg.seed)
 }
 
+func TestParseConfig_Help(t *testing.T) {
+	var out bytes.Buffer
+	_, err := parseConfig([]string{"-h"}, func(string) string { return "" }, &out)
+	require.ErrorIs(t, err, flag.ErrHelp)
+	assert.Contains(t, out.String(), "Usage of loadgen")
+	assert.Contains(t, out.String(), "-poison-rate")
+}
+
 func TestParseConfig_Errors(t *testing.T) {
-	_, err := parseConfig([]string{"-unknown"}, func(string) string { return "" })
+	_, err := parseConfig([]string{"-unknown"}, func(string) string { return "" }, io.Discard)
 	require.Error(t, err)
 
-	_, err = parseConfig([]string{"-rate", "0"}, func(string) string { return "" })
+	_, err = parseConfig([]string{"-rate", "0"}, func(string) string { return "" }, io.Discard)
 	require.Error(t, err)
 
-	_, err = parseConfig([]string{"-brokers", " , "}, func(string) string { return "" })
+	_, err = parseConfig([]string{"-brokers", " , "}, func(string) string { return "" }, io.Discard)
 	require.Error(t, err)
 }
 

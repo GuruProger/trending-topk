@@ -250,7 +250,7 @@ func splitBrokers(raw string) []string {
 	return brokers
 }
 
-func parseConfig(args []string, getenv func(string) string) (genConfig, error) {
+func parseConfig(args []string, getenv func(string) string, out io.Writer) (genConfig, error) {
 	defaultBrokers := getenv("KAFKA_BROKERS")
 	if defaultBrokers == "" {
 		defaultBrokers = "localhost:9092"
@@ -261,7 +261,7 @@ func parseConfig(args []string, getenv func(string) string) (genConfig, error) {
 	}
 
 	fs := flag.NewFlagSet("loadgen", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+	fs.SetOutput(out)
 	brokersRaw := fs.String("brokers", defaultBrokers, "Kafka brokers через запятую")
 	topic := fs.String("topic", defaultTopic, "топик для записи")
 	duration := fs.Duration("duration", 10*time.Second, "длительность генерации")
@@ -297,7 +297,7 @@ func parseConfig(args []string, getenv func(string) string) (genConfig, error) {
 }
 
 func main() {
-	cfg, err := parseConfig(os.Args[1:], os.Getenv)
+	cfg, err := parseConfig(os.Args[1:], os.Getenv, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loadgen: %v\n", err)
 		os.Exit(2)
