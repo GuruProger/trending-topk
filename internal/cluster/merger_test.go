@@ -125,6 +125,24 @@ func TestMerger_PartialOnPeerHTTPError(t *testing.T) {
 	assert.Equal(t, float64(1), testutil.ToFloat64(metrics.MergePeerUp.WithLabelValues(good.URL)))
 }
 
+func TestMerger_CanceledRequestDoesNotMarkPeerDown(t *testing.T) {
+	local := newLocalStore(t, map[string]int{"local": 1})
+	peer := "http://127.0.0.1:0"
+	beforePartial := testutil.ToFloat64(metrics.MergePartialResultsTotal)
+	beforeErr := testutil.ToFloat64(metrics.MergeRequestsTotal.WithLabelValues(peer, "error"))
+
+	merger := NewMerger(local, Options{Peers: []string{peer}, Timeout: time.Second})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	entries, partial := merger.GetTopEntries(ctx, 10)
+	assert.False(t, partial)
+	assert.Equal(t, []storage.QueryCount{{Query: "local", Count: 1}}, entries)
+	assert.Equal(t, beforePartial, testutil.ToFloat64(metrics.MergePartialResultsTotal))
+	assert.Equal(t, beforeErr, testutil.ToFloat64(metrics.MergeRequestsTotal.WithLabelValues(peer, "error")))
+	assert.Equal(t, float64(0), testutil.ToFloat64(metrics.MergePeerUp.WithLabelValues(peer)))
+}
+
 func TestMerger_PartialOnTimeoutAndInvalidJSON(t *testing.T) {
 	local := newLocalStore(t, map[string]int{"local": 2})
 

@@ -119,6 +119,12 @@ func (m *Merger) GetTopEntries(ctx context.Context, limit int) ([]storage.QueryC
 
 		for res := range results {
 			if res.err != nil {
+				// Отмена/таймаут контекста вызывающего (обрыв клиента или
+				// middleware.Timeout) не означает недоступность пира: ответ всё
+				// равно не будет доставлен, поэтому не искажаем partial/peer_up.
+				if ctx.Err() != nil {
+					continue
+				}
 				partial = true
 				metrics.MergeRequestsTotal.WithLabelValues(res.peer, "error").Inc()
 				metrics.MergePeerUp.WithLabelValues(res.peer).Set(0)
