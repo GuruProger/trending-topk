@@ -75,8 +75,13 @@ services:
     container_name: trending_topk_app
     ports:
       - "8080:8080"
+      - "8081:8081"
     environment:
       SERVER_PORT: "8080"
+      INTERNAL_PORT: ${INTERNAL_PORT:-8081}
+      INTERNAL_TLS_CERT_FILE: ${INTERNAL_TLS_CERT_FILE:-}
+      INTERNAL_TLS_KEY_FILE: ${INTERNAL_TLS_KEY_FILE:-}
+      INTERNAL_TLS_CA_FILE: ${INTERNAL_TLS_CA_FILE:-}
       API_TOKEN: ${API_TOKEN:-}
       API_TOKEN_PREVIOUS: ${API_TOKEN_PREVIOUS:-}
       API_READ_TOKEN: ${API_READ_TOKEN:-}
@@ -110,6 +115,12 @@ services:
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-trending-topk}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_TRACES_SAMPLE_RATIO: ${OTEL_TRACES_SAMPLE_RATIO:-1}
+      API_RATE_LIMIT_RPS: ${API_RATE_LIMIT_RPS:-0}
+      API_RATE_LIMIT_BURST: ${API_RATE_LIMIT_BURST:-200}
+      API_RATE_LIMIT_MAX_CLIENTS: ${API_RATE_LIMIT_MAX_CLIENTS:-10000}
+      STORAGE_SNAPSHOT_INTERVAL: ${STORAGE_SNAPSHOT_INTERVAL:-10s}
+      STORAGE_SNAPSHOT_TTL: ${STORAGE_SNAPSHOT_TTL:-15m}
+      REPLICA_ID: ${REPLICA_ID:-trending-topk}
     volumes:
       - stoplist_data:/data
     depends_on:
@@ -184,11 +195,31 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      alertmanager:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "--spider", "http://localhost:9090/-/healthy"]
       interval: 10s
       timeout: 5s
       retries: 3
+
+  alertmanager:
+    image: prom/alertmanager@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    container_name: wb_alertmanager
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    healthcheck:
+      test: ["CMD", "/bin/wget", "--spider", "-q", "http://localhost:9093/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
 
   grafana:
     image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
@@ -209,5 +240,6 @@ services:
 volumes:
   prometheus_data:
   grafana_data:
+  alertmanager_data:
   stoplist_data:
   redis_data:

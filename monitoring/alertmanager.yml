@@ -1,0 +1,63 @@
+# Alertmanager configuration for trending-topk.
+# The default receiver is intentionally a no-op ("null"): alerts are only
+# evaluated/logged until a real integration is enabled below.
+#
+# Expected to be mounted at /etc/alertmanager/alertmanager.yml and to listen
+# on alertmanager:9093 (referenced from monitoring/prometheus.yml).
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: "null"
+  group_by:
+    - alertname
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+  # Example: route critical alerts to Telegram, everything else to Slack.
+  # Uncomment both the routes below and the matching receivers at the bottom.
+  #
+  # routes:
+  #   - matchers:
+  #       - severity="critical"
+  #     receiver: telegram
+  #     continue: true
+  #   - matchers:
+  #       - severity=~"warning|info"
+  #     receiver: slack
+
+receivers:
+  - name: "null"
+
+  # Telegram example (bot token + chat id).
+  # - name: telegram
+  #   telegram_configs:
+  #     - bot_token: "REPLACE_WITH_TELEGRAM_BOT_TOKEN"
+  #       chat_id: 0
+  #       send_resolved: true
+  #       parse_mode: HTML
+  #       message: |
+  #         {{ range .Alerts }}
+  #         [{{ .Labels.severity | toUpper }}] {{ .Annotations.summary }}
+  #         {{ .Annotations.description }}
+  #         {{ end }}
+
+  # Slack example (incoming webhook URL).
+  # - name: slack
+  #   slack_configs:
+  #     - api_url: "https://hooks.slack.com/services/REPLACE/ME"
+  #       channel: "#alerts-trending-topk"
+  #       send_resolved: true
+  #       title: '{{ template "slack.default.title" . }}'
+  #       text: '{{ template "slack.default.text" . }}'
+
+# Optional inhibition rules, e.g. silence warnings while the service is down.
+# inhibit_rules:
+#   - source_matchers:
+#       - alertname="TrendingServiceDown"
+#     target_matchers:
+#       - severity="warning"
+#     equal:
+#       - instance

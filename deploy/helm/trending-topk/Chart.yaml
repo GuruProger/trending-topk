@@ -1,0 +1,13 @@
+apiVersion: v2
+name: trending-topk
+description: Trending Top-K service (Kafka consumer + HTTP API) with horizontal scaling
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - trending
+  - topk
+  - kafka
+home: https://github.com/GuruProger/trending-topk
+sources:
+  - https://github.com/GuruProger/trending-topk

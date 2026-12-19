@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trending-topk.fullname" . }}
+  labels:
+    {{- include "trending-topk.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.http.port }}
+      targetPort: http
+      protocol: TCP
+    {{- if .Values.service.internal.enabled }}
+    - name: internal
+      port: {{ .Values.service.internal.port }}
+      targetPort: internal
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "trending-topk.selectorLabels" . | nindent 4 }}

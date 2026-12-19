@@ -1,0 +1,160 @@
+# Default values for trending-topk.
+# The image is built from the repository Dockerfile (cmd/server, port 8080).
+
+replicaCount: 2
+
+image:
+  repository: trending-topk
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  # Public listener: /api/v1/trending, /health, /ready, /metrics.
+  http:
+    port: 8080
+  # Internal listener: GET /internal/top and GET /health for peer merge.
+  # Disable it when PEER_URLS is empty and the internal port is not needed.
+  internal:
+    enabled: true
+    port: 8081
+
+# Non-secret environment variables rendered into a ConfigMap.
+# PEER_URLS is generated from peerUrls below.
+env:
+  SERVER_PORT: "8080"
+  INTERNAL_PORT: "8081"
+  LOG_LEVEL: info
+  CORS_ALLOWED_ORIGIN: "*"
+  ENABLE_PPROF: "false"
+  MERGE_TIMEOUT: 2s
+  KAFKA_BROKERS: kafka:9092
+  KAFKA_TOPIC: search_events
+  KAFKA_GROUP_ID: trending_service
+  KAFKA_DLQ_TOPIC: search_events_dlq
+  CONSUMER_DEDUP_CACHE_SIZE: "100000"
+  CONSUMER_DEDUP_TTL: 1h
+  STORAGE_WINDOW_SIZE: 5m
+  STORAGE_BUCKET_SIZE: 1s
+  STORAGE_CACHE_TTL: 500ms
+  STORAGE_MAX_QUERY_LENGTH: "256"
+  STORAGE_MAX_UNIQUE_QUERIES: "100000"
+  STORAGE_SHARDS: "4"
+  STORAGE_STOPLIST_FILE: /data/stoplist.json
+  ANTIBOT_CACHE_SIZE: "100000"
+  ANTIBOT_MAX_TOKENS: "3"
+  ANTIBOT_REFILL_INTERVAL: 2s
+  ANTIBOT_TTL: 5m
+  REDIS_URL: redis://redis:6379/0
+  REDIS_KEY_PREFIX: trending-topk
+  REDIS_STOPLIST_SYNC_INTERVAL: 1s
+  OTEL_SERVICE_NAME: trending-topk
+  OTEL_EXPORTER_OTLP_ENDPOINT: ""
+  OTEL_TRACES_SAMPLE_RATIO: "1"
+  API_RATE_LIMIT_RPS: "0"
+  API_RATE_LIMIT_BURST: "200"
+  API_RATE_LIMIT_MAX_CLIENTS: "10000"
+  STORAGE_SNAPSHOT_INTERVAL: 10s
+  STORAGE_SNAPSHOT_TTL: 15m
+
+# Peer replicas for the network top-K merge (GET /internal/top).
+# Use the internal listener port (8081) or the HTTPS variant when internalTLS
+# is enabled. Empty list disables the merge and keeps the local top-K only.
+peerUrls: []
+# - http://trending-topk-0.trending-topk:8081
+# - http://trending-topk-1.trending-topk:8081
+
+# Optional TLS/mTLS for the internal listener and peer HTTP client.
+# The referenced Secret must contain tls.crt and tls.key (and ca.crt when
+# mtls.enabled is true). The same CA is used to verify peer server certificates
+# and (with mtls.enabled) client certificates presented to /internal/top.
+# REPLICA_ID is intentionally not set in the ConfigMap: by default the app uses
+# the pod hostname, so every replica snapshots to its own Redis key.
+internalTLS:
+  enabled: false
+  existingSecret: ""
+  mountPath: /etc/trending-topk/tls
+  certKey: tls.crt
+  privateKey: tls.key
+  mtls:
+    enabled: false
+    caKey: ca.crt
+
+# Secret values. Set create=true to render a Secret from these values,
+# or set existingSecret to reference an externally managed Secret.
+secrets:
+  create: false
+  existingSecret: ""
+  apiToken: ""
+  apiReadToken: ""
+  internalToken: ""
+
+# /data is an emptyDir mounted at /data for STORAGE_STOPLIST_FILE.
+# Swap in a PVC by extending deployment.yaml if the stop-list must survive restarts.
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+startupProbe:
+  enabled: true
+  path: /health
+  periodSeconds: 2
+  timeoutSeconds: 3
+  failureThreshold: 30
+
+livenessProbe:
+  enabled: true
+  path: /health
+  initialDelaySeconds: 10
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  enabled: true
+  path: /ready
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+podAntiAffinity:
+  enabled: true
+  # preferred | required
+  type: preferred
+  topologyKey: kubernetes.io/hostname
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "8080"
+  prometheus.io/path: "/metrics"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# Extra environment variables appended to the container. Useful for one-off
+# overrides without changing the ConfigMap-backed env map.
+extraEnv: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

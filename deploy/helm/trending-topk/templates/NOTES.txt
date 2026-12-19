@@ -1,0 +1,26 @@
+Trending Top-K установлен как {{ include "trending-topk.fullname" . }} в namespace {{ .Release.Namespace }}.
+
+Публичный API (порт {{ .Values.service.http.port }}):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "trending-topk.fullname" . }} {{ .Values.service.http.port }}:{{ .Values.service.http.port }}
+  curl "http://localhost:{{ .Values.service.http.port }}/api/v1/trending?limit=10"
+  curl "http://localhost:{{ .Values.service.http.port }}/health"
+  curl "http://localhost:{{ .Values.service.http.port }}/ready"
+  curl "http://localhost:{{ .Values.service.http.port }}/metrics"
+
+{{- if .Values.service.internal.enabled }}
+
+Внутренний listener (порт {{ .Values.service.internal.port }}, /internal/top и /health):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "trending-topk.fullname" . }} {{ .Values.service.internal.port }}:{{ .Values.service.internal.port }}
+  curl "http://localhost:{{ .Values.service.internal.port }}/internal/top?limit=10"
+{{- end }}
+
+Prometheus scrape-аннотации включены для порта {{ .Values.service.http.port }} (/metrics).
+
+{{- if .Values.secrets.existingSecret }}
+
+Секреты берутся из существующего Secret "{{ .Values.secrets.existingSecret }}".
+{{- else if not .Values.secrets.create }}
+
+API_TOKEN / API_READ_TOKEN / INTERNAL_TOKEN не заданы: публичный API без авторизации,
+внутренний endpoint без токена. Включите secrets.create или secrets.existingSecret.
+{{- end }}

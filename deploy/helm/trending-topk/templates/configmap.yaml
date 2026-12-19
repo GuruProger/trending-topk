@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "trending-topk.fullname" . }}
+  labels:
+    {{- include "trending-topk.labels" . | nindent 4 }}
+data:
+  {{- range $key, $value := .Values.env }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+  {{- if .Values.peerUrls }}
+  PEER_URLS: {{ join "," .Values.peerUrls | quote }}
+  {{- end }}
+  {{- if .Values.internalTLS.enabled }}
+  INTERNAL_TLS_CERT_FILE: {{ printf "%s/%s" .Values.internalTLS.mountPath .Values.internalTLS.certKey | quote }}
+  INTERNAL_TLS_KEY_FILE: {{ printf "%s/%s" .Values.internalTLS.mountPath .Values.internalTLS.privateKey | quote }}
+  {{- if .Values.internalTLS.mtls.enabled }}
+  INTERNAL_TLS_CA_FILE: {{ printf "%s/%s" .Values.internalTLS.mountPath .Values.internalTLS.mtls.caKey | quote }}
+  {{- end }}
+  {{- end }}
