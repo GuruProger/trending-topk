@@ -6,7 +6,9 @@
 
 **In-memory сервис топ-N поисковых запросов за последние 5 минут.** Читает поток из Kafka, агрегирует его в 300
 односекундных бакетах, отдаёт топ из кэша за ~100 нс и защищается от накруток. Go 1.26, Kafka, Prometheus, Grafana —
-весь стек поднимается одной командой `docker compose up -d --build`.
+весь стек поднимается одной командой `docker compose up -d --build`. Поддерживает горизонтальное масштабирование:
+партиционирование Kafka по `hash(query)`, несколько реплик в одной consumer group и сетевой merge top-K через
+`/internal/top`.
 
 [![Grafana dashboard](docs/screenshots/grafana-dashboard.png)](docs/screenshots/grafana-dashboard.png)
 
@@ -79,9 +81,30 @@ make smoke
 разделяются между репликами через Redis. Без `REDIS_URL` сервис работает полностью локально (in-process шардирование,
 стоп-лист в файле/памяти, локальный анти-бот).
 
-> `kafka-init` — одноразовый контейнер: создаёт топик `search_events` до старта consumer'а и завершается с кодом `0`.
-> Это исключает ситуацию, когда consumer вступает в группу раньше, чем появился топик, и навсегда остаётся с нулём
-> партиций.
+> `kafka-init` — одноразовый контейнер: создаёт `KAFKA_TOPIC` (по умолчанию `search_events`) и `KAFKA_DLQ_TOPIC`
+> (по умолчанию `search_events_dlq`) с `KAFKA_PARTITIONS` партициями (по умолчанию `4`) до старта consumer'а и
+> завершается с кодом `0`. Это исключает ситуацию, когда consumer вступает в группу раньше, чем появился топик, и
+> навсегда остаётся с нулём партиций. Исходный топик ограничен `max.message.bytes=1MB`, DLQ — `4MB` (payload в DLQ
+> хранится в base64 и занимает примерно на 33% больше).
+
+#### Кластер из двух реплик (горизонтальное масштабирование)
+
+```bash
+# app-a :18080, app-b :18081, Kafka с 4 партициями, общие Redis и consumer group
+INTERNAL_TOKEN=dev-secret make cluster-up
+
+# Любая реплика отдаёт глобальный top-K, опрашивая пира через /internal/top
+curl "http://localhost:18080/api/v1/trending?limit=10"
+
+# Остановить и удалить volume'ы кластерного стека
+make cluster-down
+```
+
+Реплики входят в один `KAFKA_GROUP_ID`: партиции делятся между ними, сообщения продюсеров/loadgen ключуются `query`
+(`kafka.Hash`), поэтому все события одного запроса попадают в одну партицию и на одну реплику. `/api/v1/trending`
+суммирует локальный top и ответы пиров (`PEER_URLS`); при недоступном пире возвращается `partial: true`.
+`/internal/top` защищён `INTERNAL_TOKEN`, если он задан. Подробности и ограничения — в разделе
+[«Масштабирование»](#-масштабирование) и [ADR-0003](docs/adr/0003-horizontal-scaling.md).
 
 ### Остановка
 
@@ -103,6 +126,9 @@ docker compose down -v    # остановить и удалить volume'ы
 | Алерты     | http://localhost:9090/alerts | —                 |
 | Grafana    | http://localhost:3000        | `admin` / `admin` |
 
+В кластерном override (`docker-compose.cluster.yml`) дополнительно поднимаются `app-a` на
+http://localhost:18080 и `app-b` на http://localhost:18081.
+
 Стоп-лист и анти-бот в Docker по умолчанию хранятся в Redis (volume `redis_data`, включён AOF). Локальный JSON-файл
 стоп-листа (volume `stoplist_data`, `/data/stoplist.json`) используется только в локальном режиме без `REDIS_URL`.
 Запись в стоп-лист (`POST`/`DELETE`) защищается Bearer-токеном `API_TOKEN`, чтение можно закрыть отдельным
@@ -120,9 +146,13 @@ read-only токеном `API_READ_TOKEN`. Токены поддерживают
 | `CORS_ALLOWED_ORIGIN` | `*` | `*`, origin или список origin через запятую; пусто — CORS выключен |
 | `LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error`; JSON-логи в stdout |
 | `ENABLE_PPROF` | `false` | Включает `/debug/pprof/*` (если задан `API_TOKEN` — требует write-токен) |
+| `PEER_URLS` | пусто | CSV базовых URL остальных реплик (`http(s)://host[:port]`) для сетевого merge top-K; пусто — single-node режим без fan-out |
+| `INTERNAL_TOKEN` | пусто | Bearer-токен для `GET /internal/top` и запросов Merger к пирам; пусто — внутренний endpoint без авторизации |
+| `MERGE_TIMEOUT` | `2s` | Таймаут одного сетевого merge top-K (должен быть > 0) |
 | `KAFKA_BROKERS` | `localhost:9092` | Адреса брокеров Kafka через запятую; каждый в формате `host:port` |
-| `KAFKA_TOPIC` | `search_events` | Топик с событиями |
-| `KAFKA_GROUP_ID` | `trending_service` | Consumer group |
+| `KAFKA_TOPIC` | `search_events` | Топик с событиями (непустой, без пробелов по краям) |
+| `KAFKA_GROUP_ID` | `trending_service` | Consumer group (непустой; одинаковый у всех реплик кластера) |
+| `KAFKA_PARTITIONS` | `4` (compose) | Число партиций `KAFKA_TOPIC` и `KAFKA_DLQ_TOPIC`, создаваемых `kafka-init` в Docker Compose (`>= числа реплик`) |
 | `CONSUMER_DEDUP_CACHE_SIZE` | `100000` | Размер локального LRU-кэша дедупликации по `event_id` (если `REDIS_URL` не задан) |
 | `CONSUMER_DEDUP_TTL` | `1h` | TTL ключа `event_id` в Redis-дедупликации (при `REDIS_URL`) |
 | `KAFKA_DLQ_TOPIC` | `search_events_dlq` | Dead-letter topic для poison-сообщений (`invalid_json`/`invalid_query`); пусто — DLQ выключен |
@@ -148,9 +178,11 @@ read-only токеном `API_READ_TOKEN`. Токены поддерживают
 `getEnvFloat` — вне `0..1`), а также пустые строковые (`LOG_LEVEL`, `REDIS_KEY_PREFIX`, `OTEL_SERVICE_NAME`)
 заменяются значениями по умолчанию. Семантически несовместимая конфигурация, прошедшая разбор (порт вне `1..65535`,
 брокер не `host:port`, бакет меньше секунды или не кратен ей, окно меньше бакета или не делится на бакет нацело,
-`STORAGE_SHARDS > 64`, нецелевой `CONSUMER_DEDUP_TTL`, пробелы в `KAFKA_DLQ_TOPIC`, некорректный `REDIS_URL`
-(схема не `redis`/`rediss` или нет host), некорректный OTLP-endpoint), останавливает старт сервиса с понятной ошибкой. `KAFKA_BROKERS=a:9092,b:9092` поддерживается —
-пробелы вокруг адресов обрезаются.
+`STORAGE_SHARDS > 64`, нецелевой `CONSUMER_DEDUP_TTL`, пустые/с пробелами по краям `KAFKA_TOPIC` и `KAFKA_GROUP_ID`,
+`KAFKA_DLQ_TOPIC == KAFKA_TOPIC` (иначе poison зациклится сам в себя), пробелы в `KAFKA_DLQ_TOPIC`, некорректный
+`PEER_URLS`, неположительный `MERGE_TIMEOUT`, некорректный `REDIS_URL` (схема не `redis`/`rediss` или нет host),
+некорректный OTLP-endpoint), останавливает старт сервиса с понятной ошибкой. `KAFKA_BROKERS=a:9092,b:9092`
+поддерживается — пробелы вокруг адресов обрезаются.
 
 Пример включения авторизации записи стоп-листа:
 
@@ -209,22 +241,26 @@ docker compose down -v && docker compose up -d --build   # чистый пере
 ```
 trending-topk/
 ├── cmd/
-│   ├── server/main.go              # Точка входа, выбор local/Redis storage, OTel, graceful shutdown
+│   ├── server/main.go              # Точка входа, выбор local/Redis storage, Merger, OTel, graceful shutdown
 │   ├── server/main_test.go         # Тесты shutdown, buildStorage (local/Redis), ошибок и полной обвязки
 │   ├── producer/main.go            # Демо-продюсер (батчи, анти-бот 9 accepted / 6 blocked)
 │   ├── loadtest/                   # Нагрузочный генератор HTTP API + тесты
 │   └── loadgen/                    # Нагрузочный/soak-генератор Kafka-потока (дубли, poison) + тесты
 ├── internal/
 │   ├── api/
-│   │   ├── handler.go              # Роуты, Bearer auth write/read и ротация токенов
-│   │   ├── trending.go             # GET /api/v1/trending
+│   │   ├── handler.go              # Роуты, Bearer auth write/read, internal token, опция GlobalTop
+│   │   ├── trending.go             # GET /api/v1/trending (локальный или глобальный merge top-K)
+│   │   ├── internal_top.go         # GET /internal/top?limit=N — локальный top реплики для пиров
 │   │   ├── stoplist.go             # CRUD /api/v1/stoplist/ (лимит тела 4KB)
 │   │   ├── openapi.go              # Встроенная OpenAPI-спека GET /openapi.yaml
 │   │   ├── openapi.yaml            # Спецификация OpenAPI 3.1.0
 │   │   ├── pprof.go                # Опциональный /debug/pprof/* под write-токеном
 │   │   ├── middleware.go           # Request ID, JSON access-log, recoverer, CORS
 │   │   ├── metrics_middleware.go   # Prometheus middleware + in-flight gauge
-│   │   └── *_test.go               # HTTP и middleware-тесты
+│   │   └── *_test.go               # HTTP, middleware и internal/top тесты
+│   ├── cluster/
+│   │   ├── merger.go               # Merger: fan-out к PEER_URLS, timeout, sum/sort/limit, partial
+│   │   └── merger_test.go          # merge, суммы, сортировка, ошибки/таймауты/невалидный ответ, метрики
 │   ├── config/
 │   │   ├── config.go               # Env-конфигурация (CSV брокеры, OTel, лимиты) и валидация
 │   │   └── config_test.go
@@ -238,11 +274,12 @@ trending-topk/
 │   │   ├── kafka_bench_test.go     # Бенчмарки handleMessage (unique/duplicate)
 │   │   └── kafka_fuzz_test.go      # Fuzz raw/normalized сообщений consumer'а
 │   ├── integration/
-│   │   └── pipeline_test.go        # Compose E2E Kafka -> consumer -> API (тег integration)
+│   │   ├── pipeline_test.go        # Compose E2E Kafka -> consumer -> API + DLQ/dedup (тег integration)
+│   │   └── cluster_test.go         # E2E двух реплик: hash-партиции, disjoint top, merge (тег integration)
 │   ├── observability/
 │   │   ├── logger.go               # JSON slog-логгер по LOG_LEVEL
 │   │   └── tracing.go              # Опциональный OTLP/HTTP экспорт трейсов
-│   ├── metrics/metrics.go          # Определения 28 Prometheus-метрик
+│   ├── metrics/metrics.go          # Определения 32 Prometheus-метрик
 │   ├── models/event.go             # Контракт SearchEvent (включая event_id)
 │   └── storage/
 │       ├── storage.go              # Интерфейсы TrendingStorage/StopListStore/AntiBotLimiter, Options, Dependencies
@@ -259,16 +296,18 @@ trending-topk/
 │   └── smoke.sh                    # Smoke: демо-продюсер, accepted/blocked, /api/v1/trending
 ├── monitoring/
 │   ├── prometheus.yml              # Конфиг Prometheus + rule_files
-│   ├── alerts.yml                  # 11 алертов (down, latency, 5xx, cache, lag, anti-bot, DLQ, dedup, queue)
+│   ├── alerts.yml                  # 13 алертов (down, latency, 5xx, cache, lag, anti-bot, DLQ, dedup, queue, merge)
 │   └── grafana/provisioning/       # Auto-provisioned datasources & dashboards
 ├── docs/
 │   ├── adr/0001-architecture-and-consistency.md # ADR по in-memory окну, шардам и Redis
 │   ├── adr/0002-write-path-reliability.md       # ADR по DLQ, Redis-дедупликации и lag-метрикам
+│   ├── adr/0003-horizontal-scaling.md           # ADR по Kafka-партициям, репликам и сетевому merge
 │   └── screenshots/               # Скриншоты для README
 ├── LICENSE                         # MIT License
 ├── Dockerfile                      # Multi-stage сборка (образы закреплены по digest)
 ├── .dockerignore                   # Исключения для docker build context
 ├── docker-compose.yml              # Kafka KRaft + Redis + app + Prometheus + Grafana
+├── docker-compose.cluster.yml      # Override: две реплики app-a/app-b с PEER_URLS друг на друга
 ├── .golangci.yml                   # Конфиг golangci-lint v2
 ├── Makefile                        # build, test, test-fuzz, lint, docker-up, demo, loadtest...
 ├── .github/workflows/ci.yml        # CI: fmt/build/vet/lint/race + compose build/integration/smoke/promtool/load
@@ -314,14 +353,15 @@ flowchart LR
 
 | Компонент                    | Назначение                                                                 |
 |------------------------------|----------------------------------------------------------------------------|
-| **Kafka Consumer**           | Читает поток событий с батчингом и graceful shutdown                       |
+| **Kafka Consumer**           | Читает поток событий с батчингом и graceful shutdown; в кластере делит партиции по `KAFKA_GROUP_ID` |
 | **ShardedStorage**           | `STORAGE_SHARDS` RingBuffer-шардов, роутинг по FNV-1a `hash(query)`; merge top-K |
+| **Cluster Merger**           | При `PEER_URLS`: параллельно опрашивает `/internal/top` пиров, суммирует count, сортирует и обрезает limit; при сбое пира — `partial` |
 | **Ring Buffer (шард)**       | 300 односекундных бакетов = 5-минутное окно; агрегатор и TTL-кэш на шард   |
 | **Global Aggregator**        | Precomputed счётчики шарда для O(1) чтения топа                            |
 | **Cache**                    | TTL 500ms + single-flight rebuild на шард                                  |
 | **Anti-Bot**                 | Локальный Token Bucket + LRU или Redis Lua-скрипт (общий лимит реплик)    |
 | **Stop-List**                | Локальный JSON-файл/память или Redis SET (разделяется между репликами)    |
-| **Redis (опционально)**      | `REDIS_URL`: стоп-лист, анти-бот; окно top-K остаётся in-memory            |
+| **Redis (опционально)**      | `REDIS_URL`: стоп-лист, анти-бот, дедупликация `event_id`; окно top-K остаётся in-memory на каждой реплике |
 
 ---
 
@@ -370,7 +410,9 @@ flowchart LR
 
 ### `GET /api/v1/trending?limit=N`
 
-Возвращает топ-N популярных запросов за последние 5 минут.
+Возвращает топ-N популярных запросов за последние 5 минут. В single-node режиме (`PEER_URLS` пуст) читается
+локальное окно процесса. В кластерном режиме топ собирается сетевым merge: локальный top и ответы пиров
+суммируются по `query`, сортируются по `count desc, query asc` и обрезаются до `limit`.
 
 **Параметры:**
 
@@ -405,6 +447,17 @@ curl "http://localhost:8080/api/v1/trending?limit=5"
 }
 ```
 
+В кластерном режиме при ошибке/таймауте хотя бы одного пира ответ остаётся `200` с частичным топом по живым
+репликам и полем `"partial": true` (в нормальном ответе поле отсутствует):
+
+```json
+{
+  "queries": ["iphone 17", "кроссовки nike"],
+  "count": 2,
+  "partial": true
+}
+```
+
 **Пример ошибки:**
 
 ```bash
@@ -413,6 +466,26 @@ curl -i "http://localhost:8080/api/v1/trending?limit=abc"
 # Content-Type: application/json
 #
 # {"error":"Invalid limit parameter","request_id":"6f4a68da27b5bc46d829b49e3ad6ff4e"}
+```
+
+### `GET /internal/top?limit=N`
+
+Внутренний эндпоинт для сетевого merge: возвращает **локальный** top реплики с абсолютными счётчиками и не
+опрашивает других пиров (чтобы исключить рекурсию). Используется `Merger` других реплик.
+
+- `limit` (optional) — по умолчанию `100`, максимум `10000`; нечисловое значение или `< 1` → `400`.
+- Если задан `INTERNAL_TOKEN`, требуется заголовок `Authorization: Bearer <token>`, иначе `401` с
+  `WWW-Authenticate: Bearer realm="trending-topk-internal"`. Без токена эндпоинт открыт (рекомендуется задавать
+  токен и/или закрывать его на уровне сети/ingress).
+
+```json
+{
+  "queries": [
+    {"query": "iphone 17", "count": 42},
+    {"query": "кроссовки nike", "count": 17}
+  ],
+  "count": 2
+}
 ```
 
 ### `/api/v1/stoplist/` и `/api/v1/stoplist`
@@ -712,7 +785,7 @@ Docker-стека.
 
 ## 📊 Мониторинг
 
-Сервис экспортирует **28 метрик Prometheus**, сгруппированных по назначению.
+Сервис экспортирует **32 метрики Prometheus**, сгруппированных по назначению.
 
 ### Business-метрики
 
@@ -732,9 +805,13 @@ Docker-стека.
 - `trending_api_in_flight_requests` — gauge одновременно обрабатываемых HTTP-запросов (конкурентность)
 - `trending_consumer_processing_duration_seconds` — время обработки одного Kafka-сообщения
 - `trending_kafka_message_lag_seconds` — отставание от реального времени
-- `trending_kafka_consumer_lag_messages` / `_queue_length` / `_queue_capacity` — lag и заполнение очереди reader'а
+- `trending_kafka_consumer_lag_messages` / `_queue_length` / `_queue_capacity` — оценка fetch lag reader'а (для
+  group-reader kafka-go это lag последней полученной партиции, а не сумма по группе) и заполнение очереди
 - `trending_kafka_consumer_fetches_total` / `_messages_total` / `_fetch_errors_total` / `_rebalances_total` — активность consumer group
 - `trending_cache_rebuild_duration_seconds` — время самой тяжёлой операции
+- `trending_merge_requests_total{peer,status}` / `trending_merge_peer_up{peer}` — запросы merge к пирам и их доступность
+- `trending_merge_partial_results_total` — глобальные ответы с `partial: true`
+- `trending_merge_duration_seconds` — длительность сетевого merge top-K (включая локальный вклад)
 
 ### Resource-метрики
 
@@ -772,14 +849,19 @@ trending_storage_unique_queries / trending_storage_max_unique_queries
 sum by (reason) (rate(trending_dlq_messages_total[1m]))
 increase(trending_dlq_publish_errors_total[5m])
 
-# Consumer lag (сообщения) и заполнение очереди reader'а
+# Оценка fetch lag reader'а (сообщения) и заполнение очереди
 trending_kafka_consumer_lag_messages
 trending_kafka_consumer_queue_length / clamp_min(trending_kafka_consumer_queue_capacity, 1)
+
+# Сетевой merge top-K: запросы к пирам, частичные ответы и p95 длительности
+sum by (peer, status) (rate(trending_merge_requests_total[1m]))
+increase(trending_merge_partial_results_total[5m])
+histogram_quantile(0.95, sum by (le) (rate(trending_merge_duration_seconds_bucket[5m])))
 ```
 
 ### Готовый Grafana-дашборд
 
-Docker-compose автоматически поднимает Grafana с provisioned дашбордом **«Trending TopK Service»**, содержащим 11 ключевых
+Docker-compose автоматически поднимает Grafana с provisioned дашбордом **«Trending TopK Service»**, содержащим 13 ключевых
 панелей:
 
 - Events Processing Rate по статусам
@@ -792,6 +874,8 @@ Docker-compose автоматически поднимает Grafana с provisio
 - Kafka Consumer Lag & Queue
 - Dedup Cache Hits / Misses (per second)
 - Kafka Consumer Activity (fetches/messages/errors/rebalances)
+- Global Merge Requests (per second): запросы к пирам, partial-ответы, peer up
+- Global Merge Duration (p95, p99)
 
 Скриншот дашборда — в [начале README](#trending-topk).
 
@@ -824,8 +908,10 @@ http://localhost:9090/alerts.
 | `TrendingDLQPublishFailed` | ошибки публикации poison-сообщения в DLQ | critical |
 | `TrendingDLQPoisonRateHigh` | доля poison-сообщений в DLQ > 5% 10 минут | warning |
 | `TrendingDedupErrors` | ошибки Redis-дедупликации (fail-open) | warning |
-| `TrendingKafkaConsumerLagHigh` | consumer lag > 10000 сообщений 5 минут | warning |
+| `TrendingKafkaConsumerLagHigh` | оценка fetch lag reader'а > 10000 сообщений 5 минут | warning |
 | `TrendingKafkaQueueSaturated` | очередь reader'а заполнена > 80% 5 минут | warning |
+| `TrendingMergePeerDown` | `trending_merge_peer_up == 0` у пира 2 минуты | warning |
+| `TrendingMergePartialResults` | ответы с `partial: true` за 5 минут | warning |
 
 Alertmanager в MVP не поднимается — правила видны в Prometheus, но для уведомлений (Telegram/Slack/PagerDuty) нужно
 добавить Alertmanager и настроить маршруты. Валидация правил:
@@ -841,8 +927,9 @@ docker run --rm --entrypoint /bin/promtool \
 
 ## 📈 Масштабирование
 
-Сервис остаётся in-memory агрегатором: состояние окна конкретного процесса локально. Ниже — что уже реализовано
-для масштабирования, и что остаётся целевой схемой для распределённого кластера.
+Сервис остаётся in-memory агрегатором: состояние окна конкретной реплики локально. Ниже — что уже реализовано
+для масштабирования (in-process шарды, Redis-состояние, горизонтальный кластер с Kafka-партициями и сетевым merge),
+и честные границы этой схемы.
 
 ### In-process шардирование по `hash(query)` (реализовано)
 
@@ -895,7 +982,7 @@ JSON-персистентностью в `STORAGE_STOPLIST_FILE` и `AntiBot` н
 | `IsBlocked` на реплике | eventual: изменение с другой реплики видно в пределах `REDIS_STOPLIST_SYNC_INTERVAL`; устаревший `SMEMBERS` не затирает локальные записи (проверка версии) | Redis недоступен → fail-open по последнему снапшоту, повтор раз в интервал |
 | `GetAll` стоп-листа | свежий `SMEMBERS` | ошибка Redis → последний снапшот (fail-open для чтения) |
 | `Allow` анти-бота | атомарный Lua на каждый запрос; общий лимит пары `(user_id, query)` между репликами, время — `TIME` сервера Redis | Redis недоступен → fail-open (запрос пропускается) с warn-логом |
-| Окно top-K | локально в каждом процессе, в Redis не хранится | теряется при рестарте; между репликами не разделяется |
+| Окно top-K | локально на каждой реплике по её партициям; глобальный top — сетевой merge `/internal/top` | теряется при рестарте/смерти реплики; при недоступном пире — `partial: true`; в Redis не хранится |
 
 Совместимость с прежним поведением: локальный режим не требует Redis, а compose-стек по умолчанию использует
 Redis с `appendonly yes` и volume `redis_data`.
@@ -906,31 +993,70 @@ Redis с `appendonly yes` и volume `redis_data`.
   пересборка), а при `STORAGE_SHARDS>1` дополнительно параллелит локальные чтения шардов.
 - **Запись** ограничена мьютексом шарда; при нескольких шардах разные `query` пишутся в разные мьютексы.
   По бенчмаркам одного шарда — ~1.5M ops/s на 8 ядрах (с большим запасом для одного Kafka consumer'а).
+- **Горизонтальное масштабирование** — несколько реплик в одном `KAFKA_GROUP_ID` делят партиции Kafka по
+  `hash(query)`, а API собирает глобальный top через `/internal/top`; in-process шарды продолжают работать внутри
+  каждой реплики.
 - **Вертикальное масштабирование** — самый простой путь: больше CPU/RAM на инстанс, окно хранит только счётчики
   (`map[string]int`), а не сами события.
 - **CPU/память** не растут от RPS: фиксированные бакеты ограничивают память окна; LRU-кэши анти-бота и
   дедупликации ограничены через env, а в Redis-режиме ключи анти-бота истекают по TTL.
 
-### Горизонтальное шардирование кластера (целевая схема)
+### Горизонтальное масштабирование по Kafka-партициям (реализовано)
 
-Для нескольких процессов/реплик с полным окном top-K in-process шардирования недостаточно:
+```mermaid
+flowchart LR
+    P[Producer / loadgen<br/>Key=query, kafka.Hash] --> K[(Kafka search_events<br/>4 partitions)]
+    K --> A["app-a (group trending_service)<br/>partitions 0,1<br/>ShardedStorage"]
+    K --> B["app-b (group trending_service)<br/>partitions 2,3<br/>ShardedStorage"]
+    R[GET /api/v1/trending] --> A
+    A -->|GET /internal/top + Bearer| B
+    B -->|GET /internal/top + Bearer| A
+    A --> M["Merger: sum count,<br/>sort count desc/query asc,<br/>limit; partial on error"]
+```
 
-1. Партиционировать `search_events` по ключу `hash(query)` (или явно по `query`), чтобы все события одного запроса
-   попадали в одну Kafka-партицию и один инстанс.
-2. Каждый инстанс владеет своим диапазоном партиций и хранит полный счётчик для своих запросов.
-3. API-слой (или отдельный aggregator) опрашивает все шарды и делает k-way merge их локальных топов — тот же
-   принцип, что уже реализован в `ShardedStorage`, но через сеть.
-4. Стоп-лист и анти-бот уже могут быть общими через Redis; для строгой согласованности стоп-листа потребуется
-   синхронная проверка на каждом запросе или версионируемая доставка (БД/etcd + watch).
-5. Для лимитов анти-бота на пользователя по всем запросам (а не только по паре `(user_id, query)`) текущая схема
-   ключа недостаточна — нужен отдельный ключ по `user_id` или партиция по `user_id`.
+1. **Kafka-партиционирование по `hash(query)`.** Продюсеры (`cmd/producer`, `cmd/loadgen`, интеграционные тесты)
+   шлют сообщения с `Key = query` и `Balancer = &kafka.Hash{}`. `docker-compose.yml` создаёт `search_events` и
+   `search_events_dlq` с `KAFKA_PARTITIONS` (по умолчанию `4`) партициями. Все события одного запроса стабильно
+   попадают в одну партицию.
+2. **Consumer group.** Все реплики используют один `KAFKA_GROUP_ID` и штатный `kafka.Reader` с `GroupID`: kafka-go
+   распределяет партиции между живыми репликами, а при ребалансе перераспределяет их. Каждая реплика считает
+   локальный top-K по своим партициям в `ShardedStorage`.
+3. **Внутренний endpoint.** `GET /internal/top?limit=N` отдаёт локальный top реплики с абсолютными `count`
+   (по умолчанию `N=100`, максимум `10000`), не опрашивая пиров. При заданном `INTERNAL_TOKEN` требует Bearer-токен.
+4. **Сетевой merge.** При непустом `PEER_URLS` `internal/cluster.Merger` параллельно запрашивает `/internal/top?limit=N`
+   у всех пиров с общим таймаутом `MERGE_TIMEOUT` (по умолчанию `2s`), суммирует `count` одинаковых `query`,
+   сортирует по `count desc, query asc` и обрезает до `limit`. Корректность top-N следует из того, что глобальный
+   top-N лежит в объединении локальных top-N. Если пир недоступен/ответил ошибкой или не уложился в таймаут,
+   возвращается частичный результат (локальный + успешные пиры) и `"partial": true` в `/api/v1/trending`, растут
+   `trending_merge_partial_results_total` и `trending_merge_peer_up{peer}=0`. Если `PEER_URLS` пуст, `Merger` не
+   включается и single-node путь читает локальное хранилище напрямую.
+5. **Запуск кластера.** `docker-compose.cluster.yml` поднимает `app-a` (:18080) и `app-b` (:18081) в одном
+   consumer group и общем Redis, с `PEER_URLS` друг на друга. `make cluster-up` / `make cluster-down`.
+   Интеграционный тест `TestMultiReplicaMerge` проверяет disjoint-владение query, суммы и порядок глобального топа
+   на обеих репликах, а также `401` на `/internal/top` без токена.
+6. **Ограничения схемы.** Состояние окна при ребалансе не мигрирует: старые счётчики остаются у прежней реплики
+   до истечения окна, новые пишет новая (сумма корректна, пока обе живы); при смерти реплики её окно теряется до
+   накопления новых событий. `PEER_URLS` статичен (нет service discovery), число партиций должно быть не меньше
+   числа реплик, а каждый API-запрос делает fan-out на всех пиров (худший случай ограничен `MERGE_TIMEOUT`).
+   Подробнее — в [ADR-0003](docs/adr/0003-horizontal-scaling.md).
+
+Для лимитов анти-бота на пользователя по всем запросам (а не только по паре `(user_id, query)`) текущая схема
+ключа недостаточна — нужен отдельный ключ по `user_id` или партиция по `user_id`.
 
 ### Ограничения и эксплуатация
 
-- **Kafka consumer group**: несколько инстансов в одной группе поделят партиции, но без партиционирования по
-  `query` и сетевого merge-слоя топ получится неполным. `ShardedStorage` работает только внутри одного процесса.
-- **Холодный старт**: после рестарта окно пустое до накопления событий; для production нужен прогрев из
-  аналитического хранилища или snapshot состояния. Redis хранит только стоп-лист/анти-бот, не окно.
+- **Kafka consumer group и ребаланс**: реплики делят партиции, но окно не мигрирует между ними. После смерти
+  или рестарта реплики её партиции переходят живым, однако накопленные ею счётчики теряются — топ недосчитан по
+  этим партициям до нового прогрева. Во время ребаланса старые счётчики ещё живут на прежней реплике, новые
+  пишутся на новой, сумма корректна, пока обе реплики доступны; если прежняя реплика умерла — её окно пропадает.
+  Нужны снапшоты/transfer state и stateful ownership для строгой непрерывности.
+- **Сетевой merge**: `PEER_URLS` задаётся статически, без service discovery; неполный список пиров даёт неполный
+  топ без `partial`. Каждый запрос `/api/v1/trending` делает fan-out (параллельно, с таймаутом `MERGE_TIMEOUT`);
+  глобального кэша между репликами нет (только локальный TTL-кэш шардов). `/internal/top` живёт на том же порту,
+  что и публичный API, и без `INTERNAL_TOKEN` открыт — прикрывайте его сетью/ingress.
+- **Холодный старт**: после рестарта реплики (или перераспределения партиций) её окно пустое до накопления событий;
+  для production нужен прогрев из аналитического хранилища или snapshot состояния. Redis хранит только
+  стоп-лист/анти-бот/дедупликацию, не окно.
 - **Graceful shutdown**: сервер перестаёт принимать HTTP-запросы и одновременно отменяет consumer, затем ждёт
   завершения (таймауты 5s/10s), закрывает Kafka reader и Redis-клиент.
 - **Redis**: обязателен только при заданном `REDIS_URL`; недоступность Redis при старте — fail-fast, в работе
@@ -971,19 +1097,21 @@ go test ./internal/consumer -run='^$' -fuzz=FuzzHandleMessageNormalized -fuzztim
 make lint
 ```
 
-**192 unit-теста + 3 fuzz-цели + 15 бенчмарков + compose-интеграционный тест (тег `integration`). Покрытие:**
+**204 unit-теста + 3 fuzz-цели + 15 бенчмарков + 2 интеграционных теста (тег `integration`: pipeline и
+мульти-реплика, второй требует `CLUSTER_REPLICA_URLS`). Покрытие:**
 
 | Пакет | Тесты | Покрытие |
 |-------|------:|---------:|
 | `internal/storage` | 82 | 94.3% |
-| `internal/api` | 29 | 94.7% |
+| `internal/api` | 32 | 94.3% |
+| `internal/cluster` | 8 | 97.7% |
 | `internal/consumer` | 31 | 87.1% |
-| `internal/config` | 6 | 99.0% |
+| `internal/config` | 6 | 99.2% |
 | `internal/observability` | 8 | 93.9% |
-| `cmd/server` | 14 | 82.1% |
+| `cmd/server` | 14 | 81.5% |
 | `cmd/producer` | 7 | 49.2% |
 | `cmd/loadtest` | 5 | 70.0% |
-| `cmd/loadgen` | 10 | 83.6% |
+| `cmd/loadgen` | 11 | 83.4% |
 
 - `storage`: StopList (персистентность, конкурентная запись, битый файл, ошибки загрузки/записи с сохранением
   in-memory состояния), AntiBot (пустой `user_id`, конкурентное создание корзины), RingBuffer (граница окна, скачок
@@ -1000,7 +1128,11 @@ make lint
   fail-closed, лимит тела 4KB для POST/DELETE (`413`), `invalid_query`/JSON-ошибки, `X-Request-ID`
   (валидный/невалидный/сгенерированный), JSON access-логи, recoverer с JSON `500` и стеком, CORS (wildcard, точные
   origin, preflight, отключение), метрики middleware (исключение служебных путей, `unmatched`, in-flight gauge),
-  pprof с авторизацией и без, ошибка `StopListStore` (Add/Remove) → JSON `500`
+  pprof с авторизацией и без, ошибка `StopListStore` (Add/Remove) → JSON `500`, `/internal/top` (counts, limit,
+  default/cap, Bearer-токен), глобальный провайдер и `partial` в `/api/v1/trending`
+- `cluster`: merge локального top и пиров (суммы, сортировка, обрезка limit, проброс limit), `partial` при
+  HTTP-ошибке/таймауте/невалидном JSON/отрицательном count, отсутствие пиров/limit 0, фильтрация нулевых count,
+  ошибки создания запроса, метрики `merge_*` и peer up
 - `consumer`: валидация и нормализация событий (пустой `query`, `timestamp ≤ 0`, клампинг будущего timestamp),
   дедупликация `event_id`, вытеснение LRU и метрики dedup, тестируемый цикл `Start` через fake reader,
   DLQ (payload без потерь, ошибка публикации → нет commit, retries), Redis-дедупликация между репликами/рестартом,
@@ -1010,24 +1142,29 @@ make lint
   регрессия невалидного UTF-8 → U+FFFD)
 - `config`: значения по умолчанию, env-переопределения (включая `KAFKA_BROKERS=a:9092,b:9092`, `KAFKA_DLQ_TOPIC`,
   `CONSUMER_DEDUP_TTL`, токены, OTel, `STORAGE_SHARDS`, `REDIS_URL`, `REDIS_KEY_PREFIX`,
-  `REDIS_STOPLIST_SYNC_INTERVAL`), fallback битых значений и семантическая валидация (брокеры, лимиты, DLQ topic,
-  dedup TTL, шарды 1..64, Redis URL/prefix/interval, OTLP endpoint, sample ratio)
+  `REDIS_STOPLIST_SYNC_INTERVAL`, `PEER_URLS`, `INTERNAL_TOKEN`, `MERGE_TIMEOUT`), fallback битых значений и
+  семантическая валидация (брокеры, пустые/пробельные topic/group, `DLQTopic == Topic`, лимиты, DLQ topic,
+  dedup TTL, шарды 1..64, peer URL, merge timeout, Redis URL/prefix/interval, OTLP endpoint, sample ratio)
 - `observability`: JSON-логгер и уровни, парсинг/нормализация OTLP endpoint, no-op без endpoint, реальный экспорт
   спанов в тестовый OTLP-сервер и shutdown
 - `server`: graceful shutdown по сигналу, ошибка listener/`Serve`, ошибка валидации конфига до запуска ресурсов,
   ошибка setup tracing, неожиданная ошибка consumer, ошибка `Stop()`, полная обвязка (CORS, read/write-токены и
   ротация, pprof, request ID, трассировка, вызов cleanup хранилища), `buildStorage` в локальном шардированном и
-  Redis-режиме (miniredis), ошибка `PING` Redis и ошибка инициализации хранилища до старта listener
+  Redis-режиме (miniredis), ошибка `PING` Redis и ошибка инициализации хранилища до старта listener, конфигурация
+  с `PEER_URLS`/`INTERNAL_TOKEN`/`MERGE_TIMEOUT`
 - `producer`: структура батчей/сценариев, ожидания 9 accepted / 6 blocked_antibot, уникальность `event_id`,
-  батчевая запись одним вызовом и проброс ошибок
-- `loadgen`: валидация флагов, генерация valid/duplicate/poison с ключом `query`, hash-balancer, ошибки writer'а,
+  ключ `query` у сообщений, батчевая запись одним вызовом и проброс ошибок
+- `loadgen`: валидация флагов и help, генерация valid/duplicate/poison с ключом `query`, hash-balancer, ошибки writer'а,
   отмена контекста, формат summary
 - `loadtest`: валидация флагов, перцентили, успешный/ошибочный сценарии, ограничение RPS
 - CI (GitHub Actions): `gofmt`, `go build`, `go vet`, `golangci-lint` v2.16.0 и `go test -race -cover` на каждый
   push/PR + отдельный job: `docker compose config`, сборка Docker-образа `app`, `promtool check rules` для алертов,
   стек Kafka + Redis + app, интеграционный тест Kafka → consumer → API (включая poison → DLQ), smoke-проверка
   (9 accepted / 6 blocked_antibot), проверка ключей анти-бота и dedup в Redis, короткий loadgen (5s) и короткий
-  loadtest (3s, 20 воркеров, max error rate 0.01)
+  loadtest (3s, 20 воркеров, max error rate 0.01); отдельный job `cluster`: `docker compose -f docker-compose.yml
+  -f docker-compose.cluster.yml config`, запуск Kafka (4 партиции) + Redis + app-a/app-b, ожидание health обоих и
+  `TestMultiReplicaMerge` (disjoint локальные топы, глобальный merge и порядок на обеих репликах, проверка `401`
+  на `/internal/top` без `INTERNAL_TOKEN`)
 
 ### Нагрузочный тест
 
@@ -1061,13 +1198,21 @@ make test-integration
 # 3. Smoke демо-продюсера и метрик (ожидает +9 accepted, +6 blocked_antibot и 200 от API)
 make smoke
 
-# 4. Общее состояние в Redis, короткий loadgen (Kafka) и loadtest (HTTP)
+# 4. Мульти-реплика: две реплики, hash(query)-партиции и сетевой merge
+make cluster-up
+CLUSTER_REPLICA_URLS=http://localhost:18080,http://localhost:18081 KAFKA_BROKERS=localhost:9092 \
+  go test -tags=integration -count=1 -run TestMultiReplicaMerge ./internal/integration
+# Деградация: остановите app-b и проверьте partial=true на app-a
+# docker stop <container app-b>; curl "http://localhost:18080/api/v1/trending?limit=3"
+make cluster-down
+
+# 5. Общее состояние в Redis, короткий loadgen (Kafka) и loadtest (HTTP)
 docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:antibot:*' | head
 docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:dedup:*' | head
 go run ./cmd/loadgen -brokers localhost:9092 -topic search_events -duration 10s -rate 500 -poison-rate 0.05
 go run ./cmd/loadtest -url "http://localhost:8080/api/v1/trending?limit=10" -duration 3s -concurrency 20
 
-# 5. Ручные проверки API/pprof/OpenAPI/CORS
+# 6. Ручные проверки API/pprof/OpenAPI/CORS
 curl -s "http://localhost:8080/api/v1/trending?limit=5"
 curl -s http://localhost:8080/openapi.yaml | head
 curl -s http://localhost:8080/metrics | grep -E 'trending_(events_processed|dedup|storage|antibot)'
@@ -1100,24 +1245,29 @@ curl -s http://localhost:9090/api/v1/rules | head
 
 | Ограничение | Следствие | Что делать в production |
 |-------------|-----------|--------------------------|
-| Окно top-K только в памяти процесса и не персистится | рестарт/rolling update теряет окно; `STORAGE_SHARDS` шардирует только внутри процесса | Kafka-партиции по `hash(query)`, stateful ownership, warmup/snapshot окна |
-| In-process `ShardedStorage` (FNV-1a по `query`) | снимает contention между query в одном процессе, но не объединяет реплики | сетевой merge-слой / координатор топов и readiness с проверкой consumer'а |
-| `STORAGE_MAX_UNIQUE_QUERIES` действует на шард | суммарная ёмкость = `STORAGE_SHARDS × лимит` | единый лимит на уровне кластера/координатора |
+| Окно top-K только в памяти реплики и не персистится | рестарт/смерть реплики/rolling update теряет её окно; при ребалансе состояние не мигрирует, новая реплика считает партицию с нуля | stateful ownership, snapshot/transfer состояния и warmup окна, readiness с проверкой consumer'а |
+| Горизонтальный масштаб: Kafka-партиции `hash(query)` + consumer group + `/internal/top` merge | реплики делят партиции и собирают глобальный top; при смерти пира возвращается `partial: true`; `PEER_URLS` статичен, global-кэша нет, fan-out на каждый запрос | service discovery/health-aware peers, глобальный кэш или отдельный aggregator, PDB и план ребалансов |
+| `/internal/top` на том же порту, что и публичный API | без `INTERNAL_TOKEN` локальные счётчики query доступны любому, кто достучается до порта; неполный `PEER_URLS` даёт неполный топ без `partial` | отдельный internal-listener/ingress-политика, mTLS, автоматическая регистрация пиров |
+| `STORAGE_MAX_UNIQUE_QUERIES` действует на шард и реплику | суммарная ёмкость кластера = `реплики × STORAGE_SHARDS × лимит`; на одну партицию приходится свой лимит | единый лимит на уровне кластера/координатора |
 | Стоп-лист: локальный JSON-файл (1 writer) или Redis SET | локальный файл не годится для нескольких реплик; Redis-фильтрация eventual в пределах `REDIS_STOPLIST_SYNC_INTERVAL`, ошибки записи → `500` | версионируемый стоп-лист (БД/etcd + watch) и/или синхронная проверка на запросе |
 | Анти-бот: локальный LRU или Redis Lua по паре `(user_id, query)` | в Redis-режиме fail-open при недоступном Redis; лимиты по пользователю на все запросы не общие; `trending_antibot_cache_size` не ведётся | Redis HA с мониторингом, отдельный ключ/лимит по `user_id`, fail-closed там, где важнее защита |
 | Redis — опциональная внешняя зависимость | при `REDIS_URL` старт падает, если Redis недоступен (`PING` 3s); в работе возможна деградация fail-open | HA Redis (Sentinel/Cluster), AOF/репликация, алерты на доступность и латентность |
 | Bearer-токены стоп-листа (write/read + ротация `*_PREVIOUS`) | нет полноценных ролей, per-user токенов и аудита | OAuth2/mTLS + RBAC, per-token scopes и аудит-лог |
-| Дедупликация `event_id`: LRU в памяти или Redis SET NX EX с TTL `CONSUMER_DEDUP_TTL` | в Redis-режиме переживает рестарт и общая между репликами в пределах TTL; при недоступном Redis — fail-open (возможны дубли); без Redis рестарт/вытеснение LRU теряет память о дублях | Redis HA, идемпотентное хранилище / compacted topic / окно по времени |
+| Дедупликация `event_id`: LRU в памяти или Redis SET NX EX с TTL `CONSUMER_DEDUP_TTL` | в Redis-режиме общая между репликами и переживает рестарт в пределах TTL; при недоступном Redis — fail-open (возможны дубли); без Redis рестарт/вытеснение LRU теряет память; маркер ставится до `storage.Add`/commit, поэтому падение в этом окне может привести к отбрасыванию повторной доставки как дубля (окно потери, требует идемпотентного хранилища для строгого at-least-once) | Redis HA, идемпотентное хранилище/транзакционный commit, compacted topic или окно по времени |
+| DLQ хранит исходный payload в base64 (+33%) | compose ограничивает исходный топик 1MB, DLQ — 4MB (broker `message.max.bytes=4MB`), поэтому poison до 1MB помещается; сообщения >1MB от внешних продюсеров отклоняются source-топиком | лимит на размер сообщения в контракте, ссылка на объектное хранилище (hash/URI) для больших payload |
+| Внутренние ручки `KAFKA_TOPIC`/`KAFKA_GROUP_ID`/`KAFKA_DLQ_TOPIC` | `DLQTopic == Topic` и пустые topic/group отклоняются на старте; `kafka-init` создаёт кастомные имена топиков из env | динамическое создание/проверка топиков вне compose (Terraform/оператор) |
 | Окно и бакет меняются только через env + рестарт | нельзя динамически изменить окно без потери состояния | перезапуск с новым конфигом или версионирование снапшотов |
 | `cmd/loadgen` даёт Kafka-поток (дубли/poison), `cmd/loadtest` — HTTP API; длительного soak на часы нет | e2e-замер 20s: ~9.4k сообщений, 0 ошибок loadgen, DLQ 460, consumer lag 0; access-лог на info синхронный (см. pprof) | длительный soak с SLO-бюджетами, асинхронный логгер и pprof до/после |
 | Алерты без Alertmanager | нет уведомлений, только UI Prometheus | Alertmanager + маршруты в Telegram/Slack/PagerDuty |
-| Нет HA и zero-downtime обновлений | один процесс (пусть и с in-process шардами) | несколько инстансов, stateful ownership, PDB и план warmup |
+| Нет полноценного HA и zero-downtime обновлений | реплик может быть несколько и API доступен при смерти пира (partial), но окно умершей реплики теряется, а rolling update пересоздаёт окно каждой реплики | stateful ownership и snapshot/warmup, readiness с проверкой consumer'а, PDB и контролируемый rolling update |
 
 **Лицензия:** [MIT](LICENSE). Архитектурные решения и модель согласованности описаны в
-[ADR-0001](docs/adr/0001-architecture-and-consistency.md) и
-[ADR-0002](docs/adr/0002-write-path-reliability.md).
+[ADR-0001](docs/adr/0001-architecture-and-consistency.md),
+[ADR-0002](docs/adr/0002-write-path-reliability.md) и
+[ADR-0003](docs/adr/0003-horizontal-scaling.md).
 
-**Куда развивать:** распределённое шардирование Kafka по `hash(query)` с сетевым merge-слоем, persistence
-истории/снапшотов окна, query velocity limit, Redis HA и Alertmanager, Helm-чарт и длительные нагрузочные прогоны с
-Kafka-потоком. Уже реализованы: JSON-логи, request ID, опциональный OpenTelemetry, pprof, OpenAPI 3.1,
-in-process шардирование, Redis-адаптеры стоп-листа/анти-бота, property/fuzz-тесты и расширенный CI.
+**Куда развивать:** миграция/снапшоты окна и warmup партиций, service discovery пиров и health-aware маршрутизация,
+стриминговая передача состояния при ребалансе, query velocity limit, Redis HA и Alertmanager, Helm-чарт и длительные
+нагрузочные прогоны с Kafka-потоком. Уже реализованы: JSON-логи, request ID, опциональный OpenTelemetry, pprof,
+OpenAPI 3.1, in-process шардирование, Redis-адаптеры стоп-листа/анти-бота/дедупликации, DLQ, Kafka-партиционирование
+по `hash(query)` и горизонтальный merge top-K между репликами, property/fuzz-тесты и расширенный CI.

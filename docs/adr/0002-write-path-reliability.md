@@ -60,3 +60,25 @@
   per-partition lag consumer group; для точной диагностики перекосов нужны
   per-partition метрики (следующий шаг вместе с ownership партиций).
 - `trending_dedup_cache_size` отражает локальный LRU и в Redis-режиме не ведётся.
+
+## Уточнения по итогам ревью (2026-12-19)
+
+- **DLQ и topic names.** `KAFKA_DLQ_TOPIC == KAFKA_TOPIC` и пустые/пробельные
+  `KAFKA_TOPIC`/`KAFKA_GROUP_ID` теперь отклоняются валидацией конфига; `kafka-init`
+  создаёт кастомные `KAFKA_TOPIC`/`KAFKA_DLQ_TOPIC` из env.
+- **Размер DLQ.** Payload в base64 занимает примерно на 33% больше исходного.
+  В compose broker принимает сообщения до 4MB, source-топик ограничен 1MB
+  (`max.message.bytes=1048588`), DLQ — 4MB, поэтому poison из source-топика
+  помещается в DLQ. Для очень больших payload нужен внешний blob-store (не реализован).
+- **Порядок дедупликации.** `CheckAndRemember` (Redis `SET NX EX` / LRU) выполняется
+  до `storage.Add` и commit offset. Это защищает от дублей при ребалансе, но создаёт
+  окно: падение процесса между установкой маркера и commit может привести к тому, что
+  повторная доставка после рестарта будет отброшена как дубль (в пределах TTL).
+  Строгий at-least-once требует идемпотентного хранилища или отложенной записи маркера
+  после commit; осознанный trade-off MVP, зафиксирован в README.
+- **Семантика lag-метрики.** `kafka.Reader.Stats().Lag` в group-reader'е kafka-go —
+  это оценка fetch lag последней полученной партиции, а не суммарный lag consumer
+  group. Help/документация и алерт переформулированы, чтобы не вводить в заблуждение;
+  точный per-partition lag — следующий шаг вместе с ownership-метриками.
+- **`loadgen -h`.** Help теперь печатается в stderr и завершает процесс с кодом 0
+  (`flag.ErrHelp`), ошибки флагов — с кодом 2.
