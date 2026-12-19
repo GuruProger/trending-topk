@@ -108,3 +108,20 @@
 - `/internal/top` отдаёт локальные счётчики query без фильтрации; при
   необходимости скрыть его из публичного контура используйте отдельный
   internal-listener или ingress-политику.
+
+
+## Уточнения после P2 (2026-12-19)
+
+- `/internal/top` вынесен с публичного порта на отдельный internal-listener
+  (`INTERNAL_PORT=8081`); на публичном порту он возвращает `404`. См.
+  [ADR-0005](0005-operational-readiness.md).
+- Для internal-listener и запросов Merger к пирам поддерживаются TLS/mTLS
+  (`INTERNAL_TLS_CERT_FILE`, `INTERNAL_TLS_KEY_FILE`, `INTERNAL_TLS_CA_FILE`);
+  `PEER_URLS` в compose/Helm указывают на внутренний порт `:8081` (или
+  `https://...:8081` при включённом TLS).
+- В кластерном compose опубликованы внутренние порты `18082`/`18083`
+  (`app-a`/`app-b`); интеграционный тест получает их через
+  `CLUSTER_INTERNAL_URLS`.
+- Окно реплики может восстанавливаться из per-replica снапшота в Redis
+  (`STORAGE_SNAPSHOT_INTERVAL`/`STORAGE_SNAPSHOT_TTL`), но ownership между
+  репликами по-прежнему не мигрирует; см. [ADR-0004](0004-window-snapshot-warmup.md).

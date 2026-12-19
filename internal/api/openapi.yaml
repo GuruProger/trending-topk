@@ -12,6 +12,8 @@ info:
     - `API_READ_TOKEN` / `API_READ_TOKEN_PREVIOUS` — опциональные read-only токены для GET стоп-листа. Если задан хотя бы один, GET требует Bearer одного из read-токенов или write-токенов; иначе GET публичный.
     - `CORS_ALLOWED_ORIGIN` — Origin для CORS; пустое значение отключает CORS.
     - `ENABLE_PPROF=true` — включает `/debug/pprof/*`; при заданном `API_TOKEN` pprof защищён Bearer. В данную спецификацию pprof не входит.
+    - `API_RATE_LIMIT_RPS` / `API_RATE_LIMIT_BURST` — token-bucket rate limiting для путей `/api/v1/*` по ключу Bearer-токена или IP клиента; при превышении возвращается `429` с `Retry-After`. `/health`, `/ready`, `/metrics`, `/openapi.yaml` не лимитируются.
+    - `INTERNAL_PORT` (по умолчанию 8081) — отдельный internal-listener для `GET /internal/top` и `GET /health`; на публичном порту `/internal/top` возвращает `404`. Поддерживаются TLS/mTLS (`INTERNAL_TLS_*`).
 servers:
   - url: http://localhost:8080
     description: Локальный сервер.
@@ -71,6 +73,23 @@ paths:
               example:
                 error: Invalid limit parameter
                 request_id: '7f3c9a2b1d4e5f60'
+        '429':
+          description: Превышен лимит запросов (`API_RATE_LIMIT_RPS`) для ключа клиента.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            Retry-After:
+              description: Через сколько секунд повторить запрос (целое >= 1, округление вверх).
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Too Many Requests
+                request_id: '7f3c9a2b1d4e5f60'
         '500':
           description: Внутренняя ошибка сервера.
           headers:
@@ -127,6 +146,23 @@ paths:
                 $ref: '#/components/schemas/Error'
               example:
                 error: Unauthorized
+                request_id: '7f3c9a2b1d4e5f60'
+        '429':
+          description: Превышен лимит запросов (`API_RATE_LIMIT_RPS`) для ключа клиента.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            Retry-After:
+              description: Через сколько секунд повторить запрос (целое >= 1, округление вверх).
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Too Many Requests
                 request_id: '7f3c9a2b1d4e5f60'
         '500':
           description: Внутренняя ошибка сервера.
@@ -211,6 +247,23 @@ paths:
               example:
                 error: Слишком большой запрос
                 request_id: '7f3c9a2b1d4e5f60'
+        '429':
+          description: Превышен лимит запросов (`API_RATE_LIMIT_RPS`) для ключа клиента.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            Retry-After:
+              description: Через сколько секунд повторить запрос (целое >= 1, округление вверх).
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Too Many Requests
+                request_id: '7f3c9a2b1d4e5f60'
         '500':
           description: Внутренняя ошибка сервера.
           headers:
@@ -294,6 +347,23 @@ paths:
               example:
                 error: Слишком большой запрос
                 request_id: '7f3c9a2b1d4e5f60'
+        '429':
+          description: Превышен лимит запросов (`API_RATE_LIMIT_RPS`) для ключа клиента.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+            Retry-After:
+              description: Через сколько секунд повторить запрос (целое >= 1, округление вверх).
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Too Many Requests
+                request_id: '7f3c9a2b1d4e5f60'
         '500':
           description: Внутренняя ошибка сервера.
           headers:
@@ -325,6 +395,39 @@ paths:
               schema:
                 type: string
               example: OK
+  /ready:
+    get:
+      tags:
+        - System
+      operationId: readinessCheck
+      summary: Проверка готовности
+      description: |
+        Проверяет готовность зависимостей (в Redis-режиме — доступность Redis, таймаут 2s). В локальном режиме всегда готов.
+        Не проверяет назначение партиций Kafka и не лимитируется rate limiter'ом.
+      security: []
+      responses:
+        '200':
+          description: Сервис готов принимать трафик.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: OK
+        '503':
+          description: Зависимость недоступна; под не должен получать трафик.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Not ready
+                request_id: '7f3c9a2b1d4e5f60'
   /metrics:
     get:
       tags:
@@ -389,7 +492,7 @@ components:
   schemas:
     TrendingResponse:
       type: object
-      description: Топ поисковых запросов. В кластерном режиме при ошибке/таймауте пира содержит `partial: true`.
+      description: "Топ поисковых запросов. В кластерном режиме при ошибке/таймауте пира содержит `partial: true`."
       required:
         - queries
         - count
