@@ -74,3 +74,57 @@ groups:
         annotations:
           summary: "Анти-бот блокирует больше половины событий"
           description: "Доля заблокированных анти-ботом событий выше 50% последние 10 минут (текущее значение: {{ $value | humanizePercentage }}). Возможна атака или слишком строгие лимиты."
+
+      - alert: TrendingDLQPublishFailed
+        expr: increase(trending_dlq_publish_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Не удалось опубликовать poison-сообщение в DLQ"
+          description: "Consumer остановится без commit offset, чтобы не потерять сообщение. Проверьте доступность Kafka/DLQ topic ({{ $value }} ошибок за 5м)."
+
+      - alert: TrendingDLQPoisonRateHigh
+        expr: |
+          sum(rate(trending_dlq_messages_total[5m]))
+          /
+          clamp_min(sum(rate(trending_events_processed_total[5m])), 1e-9)
+          > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Высокая доля poison-сообщений в DLQ"
+          description: "Более 5% событий уходят в DLQ последние 10 минут (текущее значение: {{ $value | humanizePercentage }}). Проверьте контракт продюсеров и схему payload."
+
+      - alert: TrendingDedupErrors
+        expr: increase(trending_dedup_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ошибки Redis-дедупликации (fail-open)"
+          description: "Хранилище дедупликации возвращает ошибки; событие пропускается дальше, возможны дубли. Проверьте Redis и сеть ({{ $value }} ошибок за 5м)."
+
+      - alert: TrendingKafkaConsumerLagHigh
+        expr: max(trending_kafka_consumer_lag_messages) > 10000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Большой consumer lag в сообщениях"
+          description: "Суммарный lag consumer group превышает 10000 сообщений последние 5 минут (текущее значение: {{ $value }})."
+
+      - alert: TrendingKafkaQueueSaturated
+        expr: |
+          max(
+            trending_kafka_consumer_queue_length
+            /
+            clamp_min(trending_kafka_consumer_queue_capacity, 1)
+          ) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Очередь Kafka reader переполнена"
+          description: "Внутренняя очередь reader'а заполнена более чем на 80% последние 5 минут (текущее значение: {{ $value | humanizePercentage }}). Consumer не успевает обрабатывать поток."

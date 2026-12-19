@@ -91,6 +91,18 @@ jobs:
       - name: Verify shared Redis state
         run: |
           test -n "$(docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:antibot:*')"
+          test -n "$(docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:dedup:*')"
+
+      - name: Kafka loadgen smoke (5s, duplicates and poison)
+        run: >
+          go run ./cmd/loadgen
+          -brokers localhost:9092
+          -topic search_events
+          -duration 5s
+          -rate 200
+          -duplicate-rate 0.1
+          -poison-rate 0.05
+          -seed 1
 
       - name: Load test smoke (3s)
         run: >

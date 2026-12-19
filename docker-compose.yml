@@ -33,12 +33,16 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    entrypoint: ["/bin/sh", "-c"]
+    entrypoint: ["/bin/sh", "-ec"]
+    environment:
+      KAFKA_PARTITIONS: ${KAFKA_PARTITIONS:-1}
     command:
-      - >
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092
-        --create --if-not-exists --topic search_events
-        --partitions 1 --replication-factor 1
+      - |
+        for topic in search_events search_events_dlq; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 \
+            --create --if-not-exists --topic "$$topic" \
+            --partitions "$${KAFKA_PARTITIONS:-1}" --replication-factor 1
+        done
     restart: "no"
 
   redis:
@@ -73,7 +77,9 @@ services:
       KAFKA_BROKERS: kafka:29092
       KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
       KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-trending_service}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-search_events_dlq}
       CONSUMER_DEDUP_CACHE_SIZE: ${CONSUMER_DEDUP_CACHE_SIZE:-100000}
+      CONSUMER_DEDUP_TTL: ${CONSUMER_DEDUP_TTL:-1h}
       STORAGE_WINDOW_SIZE: ${STORAGE_WINDOW_SIZE:-5m}
       STORAGE_BUCKET_SIZE: ${STORAGE_BUCKET_SIZE:-1s}
       STORAGE_CACHE_TTL: ${STORAGE_CACHE_TTL:-500ms}
@@ -113,6 +119,30 @@ services:
       KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
       ANTIBOT_MAX_TOKENS: ${ANTIBOT_MAX_TOKENS:-3}
       ANTIBOT_REFILL_INTERVAL: ${ANTIBOT_REFILL_INTERVAL:-2s}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+    restart: "no"
+
+
+  loadgen:
+    profiles: ["loadgen"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/usr/local/bin/loadgen"]
+    environment:
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-search_events}
+    command:
+      - "-duration=${LOADGEN_DURATION:-30s}"
+      - "-rate=${LOADGEN_RATE:-500}"
+      - "-duplicate-rate=${LOADGEN_DUPLICATE_RATE:-0.05}"
+      - "-poison-rate=${LOADGEN_POISON_RATE:-0.01}"
     depends_on:
       kafka:
         condition: service_healthy

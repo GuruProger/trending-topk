@@ -17,6 +17,7 @@ import (
 	"github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GuruProger/trending-topk/internal/consumer"
 	"github.com/GuruProger/trending-topk/internal/models"
 )
 
@@ -34,6 +35,8 @@ const (
 
 	// duplicateCounterPrefix — точный префикс строки counter'а в /metrics.
 	duplicateCounterPrefix = `trending_events_processed_total{status="duplicate"}`
+	// dlqInvalidJSONMetric — counter poison-сообщений invalid_json в /metrics.
+	dlqInvalidJSONMetric = `trending_dlq_messages_total{reason="invalid_json"}`
 )
 
 // TestKafkaToAPIPipeline проверяет весь путь события: Kafka → consumer → storage → HTTP API.
@@ -42,6 +45,7 @@ func TestKafkaToAPIPipeline(t *testing.T) {
 	baseURL := apiBaseURL()
 	brokers := kafkaBrokers()
 	topic := envOr("KAFKA_TOPIC", "search_events")
+	dlqTopic := envOr("KAFKA_DLQ_TOPIC", "search_events_dlq")
 
 	// Короткий таймаут: при недоступном стеке хотим быстро переходить к следующей попытке.
 	client := &http.Client{Timeout: 2 * time.Second}
@@ -53,6 +57,8 @@ func TestKafkaToAPIPipeline(t *testing.T) {
 	// 2. Запоминаем текущее значение counter'а дублей: важен прирост, а не абсолют.
 	duplicateBefore, err := metricsCounter(client, baseURL, duplicateCounterPrefix)
 	require.NoError(t, err, "не удалось прочитать counter duplicate из /metrics")
+	dlqBefore, err := metricsCounter(client, baseURL, dlqInvalidJSONMetric)
+	require.NoError(t, err, "не удалось прочитать counter DLQ invalid_json из /metrics")
 
 	runID := strconv.FormatInt(time.Now().UnixNano(), 10)
 	uniqueQuery := "integration-e2e-" + runID
@@ -74,17 +80,19 @@ func TestKafkaToAPIPipeline(t *testing.T) {
 	firstEvent := events[0]
 	events = append(events, firstEvent)
 
-	messages := make([]kafka.Message, 0, len(events))
+	messages := make([]kafka.Message, 0, len(events)+1)
 	for _, event := range events {
 		payload, err := json.Marshal(event)
 		require.NoError(t, err, "сериализация события")
-		messages = append(messages, kafka.Message{Value: payload})
+		messages = append(messages, kafka.Message{Key: []byte(event.Query), Value: payload})
 	}
+	poisonPayload := []byte(`{"query":"broken-` + runID)
+	messages = append(messages, kafka.Message{Key: []byte("poison"), Value: poisonPayload})
 
 	writer := &kafka.Writer{
 		Addr:         kafka.TCP(brokers...),
 		Topic:        topic,
-		Balancer:     &kafka.LeastBytes{},
+		Balancer:     &kafka.Hash{},
 		BatchTimeout: 10 * time.Millisecond,
 		BatchSize:    100,
 		RequiredAcks: kafka.RequireOne,
@@ -99,7 +107,7 @@ func TestKafkaToAPIPipeline(t *testing.T) {
 	defer cancel()
 	require.NoError(t, writer.WriteMessages(writeCtx, messages...),
 		"не удалось отправить события в Kafka (brokers=%v, topic=%q)", brokers, topic)
-	t.Logf("отправлено %d событий в topic %q: query=%q, 5 уникальных event_id + 1 дубль",
+	t.Logf("отправлено %d событий в topic %q: query=%q, 5 уникальных event_id + 1 дубль + 1 poison",
 		len(messages), topic, uniqueQuery)
 
 	// 3. Ждём появления query в топе — это подтверждает весь путь до HTTP API.
@@ -110,6 +118,52 @@ func TestKafkaToAPIPipeline(t *testing.T) {
 	duplicateAfter := waitForCounterIncrease(t, client, baseURL, duplicateCounterPrefix, duplicateBefore)
 	t.Logf("проверено: counter duplicate вырос с %.0f до %.0f (повторный event_id отброшен)",
 		duplicateBefore, duplicateAfter)
+
+	// 5. Poison-сообщение должно попасть в DLQ topic и увеличить метрику.
+	dlqAfter := waitForCounterIncrease(t, client, baseURL, dlqInvalidJSONMetric, dlqBefore)
+	t.Logf("проверено: counter DLQ invalid_json вырос с %.0f до %.0f", dlqBefore, dlqAfter)
+
+	record := waitForDLQRecord(t, brokers, dlqTopic, runID)
+	require.Equal(t, "invalid_json", record.Reason)
+	require.Equal(t, topic, record.SourceTopic)
+	require.Equal(t, poisonPayload, record.Payload)
+	t.Logf("проверено: DLQ-запись для offset %d содержит исходный payload", record.SourceOffset)
+}
+
+// waitForDLQRecord читает DLQ topic отдельной consumer group и ждёт запись,
+// относящуюся к текущему integration-прогону.
+func waitForDLQRecord(t *testing.T, brokers []string, dlqTopic, runID string) consumer.DeadLetter {
+	t.Helper()
+
+	reader := kafka.NewReader(kafka.ReaderConfig{
+		Brokers:     brokers,
+		Topic:       dlqTopic,
+		GroupID:     "integration-dlq-" + runID,
+		StartOffset: kafka.FirstOffset,
+		MaxWait:     500 * time.Millisecond,
+	})
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("закрытие DLQ reader: %v", err)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	for {
+		msg, err := reader.ReadMessage(ctx)
+		if err != nil {
+			t.Fatalf("не дождались DLQ-записи для %q в topic %q: %v", runID, dlqTopic, err)
+		}
+		var record consumer.DeadLetter
+		if err := json.Unmarshal(msg.Value, &record); err != nil {
+			continue
+		}
+		if strings.Contains(string(record.Payload), runID) {
+			return record
+		}
+	}
 }
 
 // envOr читает переменную окружения или возвращает fallback.
