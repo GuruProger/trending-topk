@@ -36,6 +36,9 @@ jobs:
       - name: Test
         run: go test -race -count=1 -cover ./...
 
+      - name: Fuzz smoke (5s per target)
+        run: make test-fuzz
+
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -128,6 +131,14 @@ jobs:
           -concurrency 20
           -max-error-rate 0.01
 
+      - name: Snapshot warmup integration test
+        run: go test -tags=integration -count=1 -v -run TestWindowSnapshotWarmup ./internal/integration
+        env:
+          SNAPSHOT_URL: http://localhost:8080
+          SNAPSHOT_CONTAINER: trending_topk_app
+          KAFKA_BROKERS: localhost:9092
+          KAFKA_TOPIC: search_events
+
       - name: Show compose logs on failure
         if: failure()
         run: docker compose logs --no-color --tail=200
@@ -178,6 +189,18 @@ jobs:
         env:
           CLUSTER_REPLICA_URLS: http://localhost:18080,http://localhost:18081
           CLUSTER_INTERNAL_URLS: http://localhost:18082,http://localhost:18083
+          INTERNAL_TOKEN: cluster-internal-token
+          KAFKA_BROKERS: localhost:9092
+          KAFKA_TOPIC: search_events
+
+      - name: Chaos replica stop integration test
+        run: |
+          container="$(docker compose -f docker-compose.yml -f docker-compose.cluster.yml ps -q app-a)"
+          test -n "$container"
+          CHAOS_STOP_CONTAINER="$container" go test -tags=integration -count=1 -v -run TestReplicaStopDegradesGracefully ./internal/integration
+        env:
+          CHAOS_SURVIVOR_URL: http://localhost:18081
+          CHAOS_TIMEOUT: 30s
           INTERNAL_TOKEN: cluster-internal-token
           KAFKA_BROKERS: localhost:9092
           KAFKA_TOPIC: search_events
