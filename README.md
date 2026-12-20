@@ -16,8 +16,34 @@ schema registry события, Helm-чарт и Alertmanager.
 
 <sub>Grafana после демо-прогона: rate событий по статусам, p95/p99 API, storage, anti-bot, Kafka lag и cache rebuild.</sub>
 
+## ⚡ TL;DR
+
+**Что это.** In-memory сервис топ-N поисковых запросов за скользящее 5-минутное окно: Kafka → consumer с
+commit-safe дедупликацией и DLQ → шардированное по `hash(query)` окно → HTTP API с локальным TTL-кэшем.
+Несколько реплик делят партиции Kafka и собирают глобальный top-K через internal-listener; Redis хранит общее
+состояние и per-replica снапшоты окна, Prometheus/Grafana/Alertmanager — наблюдаемость.
+
+**Ключевые цифры (замеры на 8 CPU/16 ГБ в Docker, не SLA):**
+- 1 реплика: ~20.8k req/s, p99 ~16.6 ms; 2/4 реплики: суммарно ~18.5k/~19.2k req/s (fan-out на каждый запрос).
+- 42 метрики Prometheus, 15 алертов; 256 unit-тестов, 3 fuzz-цели, 15 бенчмарков, 4 интеграционных E2E-теста.
+- CI из трёх jobs: `test` (fmt/build/vet/lint/race/fuzz smoke), `integration` (pipeline + smoke + snapshot
+  warmup), `cluster` (multi-replica merge + chaos остановки реплики).
+
+**Быстрый запуск:**
+```bash
+docker compose up -d --build
+docker compose --profile demo run --rm producer
+curl "http://localhost:8080/api/v1/trending?limit=10"
+```
+
+**Честные ограничения.** Это не production-ready HA: доставка at-least-once, ownership окна не мигрирует при
+ребалансе, снапшоты best-effort и не привязаны к committed offset, rate limit локальный на процесс, Alertmanager
+в compose без реальных уведомлений, Helm-чарт без PDB/NetworkPolicy/Ingress. Полный список —
+[«Ограничения и развитие»](#-ограничения-и-развитие), архитектурные решения — в [ADR](docs/adr/).
+
 ## 📋 Содержание
 
+- [⚡ TL;DR](#-tldr)
 - [🎯 Задача](#-задача)
 - [🚀 Быстрый старт](#-быстрый-старт)
 - [📁 Структура проекта](#-структура-проекта)
@@ -309,7 +335,8 @@ trending-topk/
 │   ├── integration/
 │   │   ├── pipeline_test.go        # Compose E2E Kafka -> consumer -> API + DLQ/dedup (тег integration)
 │   │   ├── cluster_test.go         # E2E реплик: hash-партиции, disjoint top, merge, изоляция /internal/top
-│   │   └── chaos_test.go           # E2E остановки реплики во время потока: partial, peer_up=0, API жив
+│   │   ├── chaos_test.go           # E2E остановки реплики во время потока: partial, peer_up=0, API жив
+│   │   └── snapshot_test.go        # E2E прогрева окна: периодический снапшот в Redis -> рестарт -> restore
 │   ├── observability/
 │   │   ├── logger.go               # JSON slog-логгер по LOG_LEVEL
 │   │   └── tracing.go              # Опциональный OTLP/HTTP экспорт трейсов
@@ -1223,10 +1250,13 @@ flowchart LR
   internal-listener (`INTERNAL_PORT`, по умолчанию `8081`; публичный порт → `404`), но без `INTERNAL_TOKEN` и
   TLS/mTLS он открыт любому, кто достучается до порта — прикрывайте сетью/NetworkPolicy и включайте токен/mTLS.
 - **Холодный старт и снапшоты окна**: при `REDIS_URL` и `STORAGE_SNAPSHOT_INTERVAL > 0` реплика периодически
-  сохраняет окно в Redis и на старте восстанавливает только свой ключ (`REPLICA_ID`); события между последним
-  снапшотом и остановкой теряются, TTL `STORAGE_SNAPSHOT_TTL` ограничивает давность. Без Redis/при интервале `0`
-  окно после рестарта пустое до накопления событий; для production нужен stateful ownership/transfer и прогрев
-  из аналитического хранилища.
+  сохраняет окно в Redis и на старте восстанавливает только свой ключ (`REPLICA_ID`); TTL `STORAGE_SNAPSHOT_TTL`
+  ограничивает давность. Снапшот — снимок storage, а не атомарная пара с committed offset: при аварии события
+  после последнего снапшота могут потеряться (offset уже закоммичен), а событие, попавшее в снапшот до commit,
+  может посчитаться дважды после повторной доставки. Graceful shutdown останавливает consumer и сохраняет
+  финальный снапшот, сокращая окно потерь, но не делая его транзакционным. Без Redis/при интервале `0` окно после
+  рестарта пустое до накопления событий; для production нужны watermark offset'ов/stateful ownership и transfer
+  состояния (см. [ADR-0004](docs/adr/0004-window-snapshot-warmup.md)).
 - **Rate limiting и readiness**: token bucket (`API_RATE_LIMIT_RPS`) локальный для процесса, не распределён между
   репликами; ключ — Bearer-токен или IP из `RemoteAddr` (без доверенных прокси). `/ready` проверяет только
   доступность Redis (`PING` 2s) в Redis-режиме и не отражает lag/назначение партиций Kafka; в локальном режиме
@@ -1280,8 +1310,8 @@ go test ./internal/consumer -run='^$' -fuzz=FuzzHandleMessageNormalized -fuzztim
 make lint
 ```
 
-**256 unit-тестов + 3 fuzz-цели + 15 бенчмарков + 3 интеграционных теста (тег `integration`: pipeline,
-мульти-реплика и chaos остановки реплики; требуют Docker-стек). Покрытие:**
+**256 unit-тестов + 3 fuzz-цели + 15 бенчмарков + 4 интеграционных теста (тег `integration`: pipeline,
+мульти-реплика, chaos остановки реплики и прогрев окна из снапшота; требуют Docker-стек). Покрытие:**
 
 | Пакет | Тесты | Покрытие |
 |-------|------:|---------:|
@@ -1353,16 +1383,19 @@ make lint
 - `loadtest`: валидация флагов, перцентили, успешный/ошибочный сценарии, ограничение RPS
 - `schemas`: встроенные схема и манифест registry, `LoadRegistry`, валидация корректного примера и граничных случаев
   (обязательные поля, длины, целочисленный `timestamp`, запрет лишних полей)
-- CI (GitHub Actions): job `test` — `gofmt`, `go build`, `go vet`, `golangci-lint` v2.16.0 и
-  `go test -race -cover ./...` на каждый push/PR; job `integration` — `docker compose config`, сборка образа `app`,
-  `promtool check rules`, `promtool check config` и `amtool check-config`, стек Kafka + Redis + app, проверка
-  `/ready`, internal-listener (`:8081/internal/top`) и `404` публичного `/internal/top`, интеграционный тест
-  Kafka → consumer → API (включая poison → DLQ), smoke-проверка (9 accepted / 6 blocked_antibot), проверка ключей
-  анти-бота и dedup в Redis, короткий loadgen (5s) и короткий loadtest (3s, 20 воркеров, max error rate 0.01);
-  job `cluster` — `docker compose -f docker-compose.yml -f docker-compose.cluster.yml config`, Kafka (4 партиции) +
-  Redis + app-a/app-b, ожидание health обоих, `TestMultiReplicaMerge` с `CLUSTER_REPLICA_URLS`,
-  `CLUSTER_INTERNAL_URLS` и `INTERNAL_TOKEN` (disjoint локальные топы, глобальный merge и порядок на обеих репликах,
-  изоляция публичного `/internal/top`)
+- CI (GitHub Actions): job `test` — `gofmt`, `go build`, `go vet`, `golangci-lint` v2.16.0,
+  `go test -race -cover ./...` и `make test-fuzz` (3 fuzz-цели по 5s) на каждый push/PR; job `integration` —
+  `docker compose config`, сборка образа `app`, `promtool check rules`, `promtool check config` и
+  `amtool check-config`, стек Kafka + Redis + app, проверка `/ready`, internal-listener (`:8081/internal/top`) и
+  `404` публичного `/internal/top`, интеграционный тест Kafka → consumer → API (включая poison → DLQ),
+  smoke-проверка (9 accepted / 6 blocked_antibot), проверка ключей анти-бота и dedup в Redis, короткий loadgen (5s),
+  короткий loadtest (3s, 20 воркеров, max error rate 0.01) и `TestWindowSnapshotWarmup` (снапшот в Redis → рестарт
+  контейнера → `restored_queries > 0` и query в топе); job `cluster` — `docker compose -f docker-compose.yml -f
+  docker-compose.cluster.yml config`, Kafka (4 партиции) + Redis + app-a/app-b, ожидание health обоих,
+  `TestMultiReplicaMerge` с `CLUSTER_REPLICA_URLS`, `CLUSTER_INTERNAL_URLS` и `INTERNAL_TOKEN` (disjoint локальные
+  топы, глобальный merge и порядок на обеих репликах, изоляция публичного `/internal/top`) и
+  `TestReplicaStopDegradesGracefully` (остановка app-a через `docker stop`, `partial=true`, `peer_up=0`, рост
+  partial/error-метрик, survivor `/health` и `/ready` остаются `200`)
 
 ### Нагрузочный тест
 
@@ -1400,9 +1433,14 @@ make smoke
 make cluster-up
 CLUSTER_REPLICA_URLS=http://localhost:18080,http://localhost:18081 KAFKA_BROKERS=localhost:9092 \
   go test -tags=integration -count=1 -run TestMultiReplicaMerge ./internal/integration
-# Деградация: остановите app-b и проверьте partial=true на app-a
-# docker stop <container app-b>; curl "http://localhost:18080/api/v1/trending?limit=3"
+# Chaos: остановка app-a при живом app-b (survivor должен вернуть partial=true, peer_up=0)
+CHAOS_SURVIVOR_URL=http://localhost:18081 CHAOS_STOP_CONTAINER="$(docker compose -f docker-compose.yml -f docker-compose.cluster.yml ps -q app-a)" \
+  KAFKA_BROKERS=localhost:9092 go test -tags=integration -count=1 -run TestReplicaStopDegradesGracefully ./internal/integration
 make cluster-down
+
+# 4b. Прогрев окна: периодический снапшот в Redis -> graceful restart -> восстановление
+SNAPSHOT_URL=http://localhost:8080 SNAPSHOT_CONTAINER=trending_topk_app KAFKA_BROKERS=localhost:9092 \
+  go test -tags=integration -count=1 -run TestWindowSnapshotWarmup ./internal/integration
 
 # 5. Общее состояние в Redis, короткий loadgen (Kafka) и loadtest (HTTP)
 docker compose exec -T redis redis-cli --scan --pattern 'trending-topk:antibot:*' | head
@@ -1446,7 +1484,7 @@ rate limiting, локальный schema registry, Alertmanager с `null` receiv
 
 | Ограничение | Следствие | Что делать в production |
 |-------------|-----------|--------------------------|
-| Горячее окно top-K только в памяти реплики; в Redis сохраняется периодический per-replica снапшот (`STORAGE_SNAPSHOT_INTERVAL`, TTL `STORAGE_SNAPSHOT_TTL`) | при рестарте реплика восстанавливает только свой ключ `<prefix>:window:<replica_id>`; события между последним снапшотом и остановкой теряются; при ребалансе ownership состояние не мигрирует, новая реплика считает свою партицию с нуля/из старого снапшота | stateful ownership, snapshot/transfer состояния при ребалансе, snapshot по partition, versioned schema снапшота |
+| Горячее окно top-K только в памяти реплики; в Redis сохраняется периодический per-replica снапшот (`STORAGE_SNAPSHOT_INTERVAL`, TTL `STORAGE_SNAPSHOT_TTL`) | при рестарте реплика восстанавливает только свой ключ `<prefix>:window:<replica_id>`; снапшот не атомарен с committed offset: события после последнего снапшота могут потеряться, а попавшее в снапшот до commit событие — посчитаться дважды при повторной доставке; при ребалансе ownership состояние не мигрирует, новая реплика считает свою партицию с нуля/из старого снапшота | stateful ownership, snapshot/transfer состояния при ребалансе, watermark committed offset на партицию, versioned schema снапшота |
 | Горизонтальный масштаб: Kafka-партиции `hash(query)` + consumer group + сетевой merge `/internal/top` | реплики делят партиции и собирают глобальный top; при смерти/таймауте пира возвращается `partial: true`, его окно теряется; `PEER_URLS` статичен, fan-out на каждый запрос, глобального кэша нет; неполный `PEER_URLS` даёт неполный топ без `partial` | service discovery/health-aware peers, глобальный кэш или отдельный aggregator, PDB и контролируемый rolling update |
 | Internal-listener `INTERNAL_PORT` (по умолчанию `8081`) отделён от публичного порта: только `GET /internal/top` и `GET /health`; публичный `/internal/top` → `404` | TLS/mTLS опционален (`INTERNAL_TLS_*`), `INTERNAL_TOKEN` опционален; без них локальные счётчики query доступны любому, кто достучается до internal-порта; отмена/таймаут клиентского контекста не отмечает пира down | закрыть internal-порт на уровне сети/NetworkPolicy, обязательно `INTERNAL_TOKEN` и mTLS, отдельный ingress/port |
 | `/ready` проверяет только доступность Redis (`PING` 2s) в Redis-режиме | не проверяет lag, назначение партиций Kafka и готовность consumer'а; локальный режим всегда `200`; graceful shutdown не дренирует in-flight fan-out | readiness с проверкой consumer assignment/lag, lifecycle preStop и PDB |
@@ -1465,7 +1503,7 @@ rate limiting, локальный schema registry, Alertmanager с `null` receiv
 | `cmd/loadgen` даёт Kafka-поток (дубли/poison/hot-query), `cmd/loadtest` — HTTP API | длительного soak на часы нет; замеры P1/P2 сделаны на 8 CPU/16 ГБ в Docker и не являются SLA; access-лог синхронный (`LOG_LEVEL=warn` предпочтителен) | длительный soak с SLO-бюджетами, асинхронный логгер, отдельный стенд для нагрузочных сравнений |
 | Нет полноценного HA и zero-downtime обновлений | реплик может быть несколько и API доступен при смерти пира (`partial: true`), но окно умершей реплики теряется до восстановления из снапшота, а rolling update теряет события между снапшотами | stateful ownership, миграция состояния при ребалансе, PDB, контролируемый rolling update |
 
-**Лицензия:** **Лицензия:** [MIT](LICENSE). Архитектурные решения и модель согласованности описаны в
+**Лицензия:** [MIT](LICENSE). Архитектурные решения и модель согласованности описаны в
 [ADR-0001](docs/adr/0001-architecture-and-consistency.md),
 [ADR-0002](docs/adr/0002-write-path-reliability.md),
 [ADR-0003](docs/adr/0003-horizontal-scaling.md),
